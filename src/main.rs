@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// vmswitch: eBPF データパスのローダ / 制御プレーン (PoC)
+//
+//   vmswitch attach  --dev tap0 [--vxlan vxlan0] --daemon
+//   vmswitch add-vm  --dev tap0 --vm-id 1 --tenant 7 --ip 10.0.0.5 --mac 52:54:00:00:00:05
+//   vmswitch add-remote-vm --tenant 7 --ip 10.0.0.9 --vtep 192.0.2.20
+//   vmswitch allow   --vm-id 1 --cidr 0.0.0.0/0
+//   vmswitch stats
+//
+// マップは /sys/fs/bpf/vmswitch に pin するので、attach したプロセスとは
+// 別のプロセスからポリシーを更新できる (= 制御プレーンとデータプレーンの分離)。
+
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+
+use anyhow::{anyhow, Context, Result};
+use aya::maps::lpm_trie::Key as LpmKey;
+use aya::maps::{HashMap as BpfHashMap, LpmTrie, Map, MapData, PerCpuArray};
+use aya::programs::tc::{NlOptions, TcAttachOptions};
+use aya::programs::{tc, SchedClassifier, TcAttachType};
+use aya::{EbpfLoader, Pod};
+use clap::{Parser, Subcommand};
+
+const PIN_PATH: &str = "/sys/fs/bpf/vmswitch";
+// NOTE: include_bytes! はアライメント 1 の static を作るため、object クレートの
+// ELF パースが "error parsing ELF data" で失敗する。aya の aligned 版を使うこと。
+const BPF_OBJ: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/vmswitch.bpf.o"));
+
+// BPF 側の struct vm_meta と 1 バイトも違わないレイアウトにする
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct VmMeta {
+    vm_id: u32,
+    tenant_id: u32,
+    ipv4: u32, // network byte order
+    mac: [u8; 6],
+    pad: [u8; 2],
+    flags: u32,
+}
+unsafe impl Pod for VmMeta {}
+const _: () = assert!(std::mem::size_of::<VmMeta>() == 24);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct RemoteMeta {
+    tenant_id: u32,
+    vtep_ipv4: u32, // network byte order
+}
+unsafe impl Pod for RemoteMeta {}
+const _: () = assert!(std::mem::size_of::<RemoteMeta>() == 8);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct SgKeyBody {
+    vm_id: u32,
+    addr: u32,
+}
+unsafe impl Pod for SgKeyBody {}
+
+const STAT_NAMES: &[&str] = &[
+    "rx_from_vm",
+    "drop_spoof_mac",
+    "drop_spoof_ip",
+    "drop_tenant",
+    "drop_sg",
+    "drop_no_meta",
+    "local_redirect",
+    "encap_redirect",
+    "rx_overlay",
+    "drop_vni_mismatch",
+    "drop_vtep_mismatch",
+    "decap_redirect",
+    "pass_uplink",
+];
+
+#[derive(Parser)]
+#[command(name = "vmswitch", about = "eBPF datapath for a thin IaaS (PoC)")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// BPF をロードして TAP / vxlan デバイスにアタッチする
+    Attach {
+        /// VM 側デバイス (TAP または veth)。複数指定可
+        #[arg(long = "dev", required = true)]
+        devs: Vec<String>,
+        /// collect_md モードの vxlan デバイス (省略可)
+        #[arg(long)]
+        vxlan: Option<String>,
+        /// アップリンク NIC (省略可)
+        #[arg(long)]
+        uplink: Option<String>,
+        /// アタッチ後に常駐する (Ctrl-C で detach)
+        #[arg(long)]
+        daemon: bool,
+    },
+    /// VM を登録する
+    AddVm {
+        #[arg(long)]
+        dev: String,
+        #[arg(long)]
+        vm_id: u32,
+        #[arg(long)]
+        tenant: u32,
+        #[arg(long)]
+        ip: Ipv4Addr,
+        #[arg(long)]
+        mac: String,
+    },
+    /// 別ホスト上の VM と VTEP を登録する
+    AddRemoteVm {
+        #[arg(long)]
+        tenant: u32,
+        #[arg(long)]
+        ip: Ipv4Addr,
+        /// この VM が乗っているホストの underlay IP
+        #[arg(long)]
+        vtep: Ipv4Addr,
+    },
+    /// セキュリティグループ (egress 許可 CIDR) を追加する
+    Allow {
+        #[arg(long)]
+        vm_id: u32,
+        /// 例: 0.0.0.0/0, 8.8.8.8/32
+        #[arg(long)]
+        cidr: String,
+    },
+    /// 統計を表示する
+    Stats,
+    /// (デバッグ) 埋め込まれた BPF オブジェクトを書き出す
+    DumpObj {
+        #[arg(long, default_value = "/tmp/embedded.bpf.o")]
+        out: String,
+    },
+}
+
+fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let cli = Cli::parse();
+
+    match cli.cmd {
+        Cmd::Attach {
+            devs,
+            vxlan,
+            uplink,
+            daemon,
+        } => cmd_attach(devs, vxlan, uplink, daemon),
+        Cmd::AddVm {
+            dev,
+            vm_id,
+            tenant,
+            ip,
+            mac,
+        } => cmd_add_vm(&dev, vm_id, tenant, ip, &mac),
+        Cmd::AddRemoteVm { tenant, ip, vtep } => cmd_add_remote_vm(tenant, ip, vtep),
+        Cmd::Allow { vm_id, cidr } => cmd_allow(vm_id, &cidr),
+        Cmd::Stats => cmd_stats(),
+        Cmd::DumpObj { out } => {
+            std::fs::write(&out, BPF_OBJ)?;
+            println!("wrote {} bytes to {out}", BPF_OBJ.len());
+            Ok(())
+        }
+    }
+}
+
+fn ifindex_of(dev: &str) -> Result<u32> {
+    let path = format!("/sys/class/net/{dev}/ifindex");
+    let s = std::fs::read_to_string(&path).with_context(|| format!("no such device: {dev}"))?;
+    Ok(s.trim().parse()?)
+}
+
+fn cmd_attach(
+    devs: Vec<String>,
+    vxlan: Option<String>,
+    uplink: Option<String>,
+    daemon: bool,
+) -> Result<()> {
+    std::fs::create_dir_all(PIN_PATH).ok();
+
+    let vxlan_ifindex = match &vxlan {
+        Some(d) => ifindex_of(d)?,
+        None => 0u32,
+    };
+    let uplink_ifindex = match &uplink {
+        Some(d) => ifindex_of(d)?,
+        None => 0u32,
+    };
+
+    // ロード前に定数を注入する (BPF 側の volatile const)
+    let mut ebpf = EbpfLoader::new()
+        .map_pin_path(PIN_PATH)
+        .set_global("cfg_vxlan_ifindex", &vxlan_ifindex, true)
+        .set_global("cfg_uplink_ifindex", &uplink_ifindex, true)
+        .load(BPF_OBJ)
+        .context("failed to load BPF object")?;
+
+    // VM 側デバイス: TC ingress に from_vm
+    {
+        let prog: &mut SchedClassifier = ebpf
+            .program_mut("from_vm")
+            .ok_or_else(|| anyhow!("program from_vm not found"))?
+            .try_into()?;
+        prog.load()?;
+        for dev in &devs {
+            let _ = tc::qdisc_add_clsact(dev);
+            // aya 0.13 は kernel >= 6.6 で既定の TCX (FD-based link) を使う。
+            // TCX はプロセス終了時に FD が閉じると外れるため、常駐しない
+            // attach コマンドの永続性を保つ目的で legacy netlink を明示する。
+            prog.attach_with_options(
+                dev,
+                TcAttachType::Ingress,
+                TcAttachOptions::Netlink(NlOptions::default()),
+            )
+            .with_context(|| format!("attach from_vm to {dev}"))?;
+            log::info!("attached from_vm to {dev} (ingress)");
+        }
+    }
+
+    // vxlan デバイス: TC ingress に from_overlay
+    if let Some(dev) = &vxlan {
+        let prog: &mut SchedClassifier = ebpf
+            .program_mut("from_overlay")
+            .ok_or_else(|| anyhow!("program from_overlay not found"))?
+            .try_into()?;
+        prog.load()?;
+        let _ = tc::qdisc_add_clsact(dev);
+        prog.attach_with_options(
+            dev,
+            TcAttachType::Ingress,
+            TcAttachOptions::Netlink(NlOptions::default()),
+        )
+        .with_context(|| format!("attach from_overlay to {dev}"))?;
+        log::info!("attached from_overlay to {dev} (ingress)");
+    }
+
+    log::info!("maps pinned under {PIN_PATH}");
+
+    if daemon {
+        log::info!("running; stdin に何か入力すると detach します");
+        let (tx, rx) = std::sync::mpsc::channel();
+        ctrlc_handler(tx);
+        let _ = rx.recv();
+        log::info!("detaching");
+    } else {
+        // legacy netlink link は Drop 時に明示的にフィルタを削除するため、Ebpf を
+        // 意図的にリークしてプロセス終了後も TC フィルタを維持する。マップは
+        // pin 済みなので別プロセス (add-vm / allow / stats) から操作できる。
+        log::info!("detached from process (filters remain attached)");
+        std::mem::forget(ebpf);
+    }
+    Ok(())
+}
+
+fn ctrlc_handler(tx: std::sync::mpsc::Sender<()>) {
+    // 依存を増やさないため signal handling は最小限
+    std::thread::spawn(move || {
+        let mut sig = [0u8; 1];
+        // SIGINT を待つ代わりに stdin の EOF / 何らかの入力で終了する簡易実装
+        use std::io::Read;
+        let _ = std::io::stdin().read(&mut sig);
+        let _ = tx.send(());
+    });
+}
+
+fn pinned_map_data(name: &str) -> Result<MapData> {
+    let path = PathBuf::from(PIN_PATH).join(name);
+    MapData::from_pin(&path)
+        .with_context(|| format!("open pinned map {}: attach していますか?", path.display()))
+}
+
+fn open_pinned<T: Pod, V: Pod>(name: &str) -> Result<BpfHashMap<MapData, T, V>> {
+    let map = Map::HashMap(pinned_map_data(name)?);
+    Ok(BpfHashMap::try_from(map)?)
+}
+
+fn parse_mac(s: &str) -> Result<[u8; 6]> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 {
+        return Err(anyhow!("invalid mac: {s}"));
+    }
+    let mut out = [0u8; 6];
+    for (i, p) in parts.iter().enumerate() {
+        out[i] = u8::from_str_radix(p, 16).with_context(|| format!("invalid mac octet: {p}"))?;
+    }
+    Ok(out)
+}
+
+fn cmd_add_vm(dev: &str, vm_id: u32, tenant: u32, ip: Ipv4Addr, mac: &str) -> Result<()> {
+    let ifindex = ifindex_of(dev)?;
+    let ip_be = u32::from_ne_bytes(ip.octets()); // network byte order のまま保持
+
+    let meta = VmMeta {
+        vm_id,
+        tenant_id: tenant,
+        ipv4: ip_be,
+        mac: parse_mac(mac)?,
+        pad: [0; 2],
+        flags: 0,
+    };
+
+    let mut vm_by_ifindex: BpfHashMap<_, u32, VmMeta> = open_pinned("vm_by_ifindex")?;
+    vm_by_ifindex.insert(ifindex, meta, 0)?;
+
+    let mut ifindex_by_ip: BpfHashMap<_, u32, u32> = open_pinned("ifindex_by_ip")?;
+    ifindex_by_ip.insert(ip_be, ifindex, 0)?;
+
+    println!("registered vm_id={vm_id} tenant={tenant} ip={ip} dev={dev} ifindex={ifindex}");
+    Ok(())
+}
+
+fn cmd_add_remote_vm(tenant: u32, ip: Ipv4Addr, vtep: Ipv4Addr) -> Result<()> {
+    let ip_be = u32::from_ne_bytes(ip.octets());
+    let meta = RemoteMeta {
+        tenant_id: tenant,
+        vtep_ipv4: u32::from_ne_bytes(vtep.octets()),
+    };
+
+    let mut remote_by_ip: BpfHashMap<_, u32, RemoteMeta> = open_pinned("remote_by_ip")?;
+    remote_by_ip.insert(ip_be, meta, 0)?;
+
+    println!("registered remote tenant={tenant} ip={ip} vtep={vtep}");
+    Ok(())
+}
+
+fn cmd_allow(vm_id: u32, cidr: &str) -> Result<()> {
+    let (addr, prefix) = cidr
+        .split_once('/')
+        .ok_or_else(|| anyhow!("cidr must be A.B.C.D/len"))?;
+    let addr: Ipv4Addr = addr.parse()?;
+    let prefix: u32 = prefix.parse()?;
+    if prefix > 32 {
+        return Err(anyhow!("prefix must be <= 32"));
+    }
+
+    let map = Map::LpmTrie(pinned_map_data("sg_allow")?);
+    let mut trie: LpmTrie<MapData, SgKeyBody, u8> = LpmTrie::try_from(map)?;
+
+    // prefixlen は vm_id(32bit) + CIDR プレフィックス長
+    let key = LpmKey::new(
+        32 + prefix,
+        SgKeyBody {
+            vm_id,
+            addr: u32::from_ne_bytes(addr.octets()),
+        },
+    );
+    trie.insert(&key, 1u8, 0)?;
+    println!("allow vm_id={vm_id} {cidr}");
+    Ok(())
+}
+
+fn cmd_stats() -> Result<()> {
+    let map = Map::PerCpuArray(pinned_map_data("stats")?);
+    let arr: PerCpuArray<MapData, u64> = PerCpuArray::try_from(map)?;
+
+    println!("{:<20} packets", "counter");
+    for (i, name) in STAT_NAMES.iter().enumerate() {
+        let vals = arr.get(&(i as u32), 0)?;
+        let sum: u64 = vals.iter().sum();
+        println!("{:<20} {}", name, sum);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mac_address() {
+        assert_eq!(
+            parse_mac("52:54:00:ab:cd:ef").unwrap(),
+            [0x52, 0x54, 0x00, 0xab, 0xcd, 0xef]
+        );
+        assert!(parse_mac("52:54:00:00:00").is_err());
+        assert!(parse_mac("52:54:00:00:00:gg").is_err());
+    }
+
+    #[test]
+    fn local_vm_command_has_no_remote_vtep() {
+        let cli = Cli::try_parse_from([
+            "vmswitch",
+            "add-vm",
+            "--dev",
+            "tap0",
+            "--vm-id",
+            "1",
+            "--tenant",
+            "7",
+            "--ip",
+            "10.0.0.11",
+            "--mac",
+            "52:54:00:00:00:11",
+        ])
+        .unwrap();
+
+        assert!(matches!(cli.cmd, Cmd::AddVm { .. }));
+    }
+
+    #[test]
+    fn remote_vm_command_needs_only_overlay_metadata() {
+        let cli = Cli::try_parse_from([
+            "vmswitch",
+            "add-remote-vm",
+            "--tenant",
+            "7",
+            "--ip",
+            "10.0.0.99",
+            "--vtep",
+            "192.168.1.20",
+        ])
+        .unwrap();
+
+        match cli.cmd {
+            Cmd::AddRemoteVm { tenant, ip, vtep } => {
+                assert_eq!(tenant, 7);
+                assert_eq!(ip, "10.0.0.99".parse::<Ipv4Addr>().unwrap());
+                assert_eq!(vtep, "192.168.1.20".parse::<Ipv4Addr>().unwrap());
+            }
+            _ => panic!("expected add-remote-vm"),
+        }
+    }
+}

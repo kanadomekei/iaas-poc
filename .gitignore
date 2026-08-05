@@ -1,0 +1,8 @@
+/target/
+/.cargo-home/
+/.direnv/
+/result
+.env
+.env.*
+*.swp
+*~

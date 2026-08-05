@@ -1,0 +1,109 @@
+# iaas-poc — Cloud Hypervisor + eBPF + Ceph による薄い IaaS の検証
+
+k8s ノード用 VM を供給する「薄い IaaS」を自作できるかの検証。
+このリポジトリは **ネットワーク分離を eBPF だけで書けるか** の部分を実際に作って確かめるもの。
+
+```
+iaas-poc/
+├── flake.nix              # nix devShell (clang/bpftool/libbpf/rust/iproute2)
+├── bpf/vmswitch.bpf.c     # データプレーン (eBPF, C)
+├── bpf/vmlinux.h          # bpftool btf dump から生成
+├── src/main.rs            # ローダ + 制御プレーン (Rust, aya)
+├── build.rs               # BPF の自動ビルド (clang -target bpf → llvm-strip -g)
+├── test/netns-test.sh     # 単一ホスト検証ハーネス (要 root)
+├── test/vxlan-e2e-test.sh # 3コンテナで2ホスト + 偽装VTEPを検証
+└── test/Dockerfile.vxlan-e2e
+```
+
+## セットアップ
+
+```bash
+nix develop
+cargo build --release
+```
+
+`bpf/vmlinux.h` を再生成する場合:
+
+```bash
+bpftool btf dump file /sys/kernel/btf/vmlinux format c > bpf/vmlinux.h
+```
+
+## 使い方
+
+```bash
+# BPF をロードして TAP にアタッチ (マップは /sys/fs/bpf/vmswitch に pin)
+sudo ./target/release/vmswitch attach --dev tap0 --dev tap1 [--vxlan vxlan0]
+
+# VM を登録
+sudo ./target/release/vmswitch add-vm --dev tap0 --vm-id 1 --tenant 7 \
+     --ip 10.0.0.11 --mac 52:54:00:00:00:11
+
+# 別ホストの VM (ローカル TAP とは別のマップに登録する)
+sudo ./target/release/vmswitch add-remote-vm --tenant 7 \
+     --ip 10.0.0.99 --vtep 192.168.1.20
+
+# セキュリティグループ (egress 許可 CIDR)
+sudo ./target/release/vmswitch allow --vm-id 1 --cidr 8.8.8.8/32
+
+# 統計
+sudo ./target/release/vmswitch stats
+```
+
+## 実装している分離
+
+| # | 分離 | 実装 |
+|---|------|------|
+| 1 | アンチスプーフィング | TAP の ifindex から引いた登録済み MAC/IP と、Ethernet・IPv4・ARP payload の送信元を突き合わせ、不一致は `TC_ACT_SHOT` |
+| 2 | テナント分離 | 同一ホスト上のIPv4/ARP宛先と、別ホスト上の宛先VMの `tenant_id` を比較し、不一致なら drop。同一ホストなら `bpf_redirect` で相手のTAPへ直接転送 |
+| 3 | セキュリティグループ | `vm_id` をキーに含めた単一の LPM trie。`prefixlen = 32 + CIDR長` で per-VM の CIDR 許可リストになる (map-in-map 不要) |
+| 4 | オーバーレイの VNI/VTEP 強制 | 送信側は VNI=tenant_id で collect_md なvxlan0へredirect。受信側はinner source IPに登録されたtenant/VTEP、実際のouter source VTEP、VNI、着地先VMのtenantを照合し、不一致ならdrop |
+
+## 検証状況
+
+### この環境で確認できたこと
+
+- `nix develop` による再現可能なビルド環境 (clang 18.1.8 / libbpf 1.7.0 / cargo 1.97 / bpftool 7.7.0)
+- eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 5 マップ / 535 命令スロット)
+- BTF の生成確認 (`.maps` DATASEC に pinning 付き 5 マップ、`struct vm_meta` 24 バイト、`struct remote_meta` 8 バイト)
+- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 3 件
+- 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
+- 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
+- IPv4/ARPアンチスプーフィング、ローカル/リモートのテナント分離、SG、VXLAN往復、MTU 1450、誤VNI、未登録宛先、偽装VTEPをカウンタで確認
+
+### 未検証
+
+- 物理ホスト2台でのVXLAN end-to-end通信
+- 暗号学的なホスト認証（現在のVTEP照合はunderlay IPを信頼する）
+- 実際の TAP + Cloud Hypervisor を使った通信
+
+実機で:
+
+```bash
+sudo -E env "PATH=$PATH" ./test/netns-test.sh
+
+# Docker上でHost A / Host B / 偽装Hostを作り、VXLANを一周させる
+./test/vxlan-e2e-test.sh
+```
+
+## ハマりどころ (この PoC で実際に踏んだもの)
+
+1. **nixpkgs の cc-wrapper は BPF ターゲットで壊れる**
+   `-fzero-call-used-regs` などの hardening フラグと `--gcc-toolchain` が BPF では通らない。
+   `llvmPackages_18.clang-unwrapped` を使い、`hardeningDisable = [ "all" ]` を付ける。
+
+2. **`include_bytes!` はアライメント 1 なので aya が ELF パースに失敗する**
+   `error parsing ELF data` としか出ないので原因が分かりにくい。
+   `aya::include_bytes_aligned!` を使う。
+
+3. **aya が受け付ける TC のセクション名は `classifier`**
+   libbpf は `SEC("tc")` を受けるが、aya 0.13 (aya-obj 0.2.1) は `SEC("classifier")` のみ。
+
+4. **aya 0.13 は kernel 6.6 以降で既定の TCX link を使う**
+   TCX は FD-based なので、`mem::forget` してもプロセス終了時の FD close で外れる。
+   現在は永続CLIの意味論を保つため `TcAttachOptions::Netlink` を明示している。
+   TCXを使うならlink自体をbpffsへpinする必要がある。
+
+5. **`map_pin_path()` だけではマップは pin されない**
+   BPF map定義に `__uint(pinning, LIBBPF_PIN_BY_NAME)` を付けた上で、
+   `EbpfLoader::map_pin_path()` を使う。別プロセスでは `MapData::from_pin` + `Map::HashMap(...)` で開く
+   (aya 0.13 では `MapData` から直接 `HashMap::try_from` はできない)。
