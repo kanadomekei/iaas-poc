@@ -19,6 +19,7 @@ iaas-poc/
 ├── test/vxlan-e2e-test.sh # 3コンテナで2ホスト + 偽装VTEPを検証
 ├── test/cloud-hypervisor-tap-test.sh           # 実VM + TAP 統合テスト
 ├── test/cloud-hypervisor-tap-container-test.sh # 上記を特権コンテナ内で実行
+├── test/ublk-cloud-hypervisor-test.sh           # desired ublk volume + VMM disk統合テスト
 ├── test/Dockerfile.vxlan-e2e
 └── test/Dockerfile.cloud-hypervisor
 ```
@@ -93,6 +94,7 @@ sudo ./target/release/vmswitch agent \
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
 - Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **24項目すべて通過**
+- desired volumeのmissing起動・QUIESCED復旧と、ublk diskを接続したCloud HypervisorのRunning・データ保持を確認
 - IPv4/ARPアンチスプーフィング、ローカル/リモートのテナント分離、SG、VXLAN往復、MTU 1450、誤VNI、未登録宛先、偽装VTEPをカウンタで確認
 - systemd transient serviceとして2台の実VMを起動し、agentによるmissing VMのTAP・eBPF・SG・systemd起動、稼働VMのSG追加・削除、TC `from_vm`欠落の観測・再attach、状態復元、同一tenant間のlocal redirect、systemd再起動、1台停止中も別VMのtenant driftを修復できる障害分離、SSH、host↔VM通信、guest内からのIP偽装dropを確認
 
