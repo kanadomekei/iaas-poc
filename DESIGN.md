@@ -313,6 +313,7 @@ src/main.rs            ローダ + 制御プレーン（Rust, aya 0.13）
 build.rs               clang -target bpf → llvm-strip -g を cargo から自動実行
 test/netns-test.sh     実機検証ハーネス（要 root、12項目を自動判定）
 test/vxlan-e2e-test.sh 3コンテナで2ホスト + 偽装VTEPを再現（8項目）
+test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF（6項目）
 ```
 
 ### 実装済みの分離
@@ -331,11 +332,16 @@ test/vxlan-e2e-test.sh 3コンテナで2ホスト + 偽装VTEPを再現（8項�
   アンチスプーフィング、ローカル/リモートのテナント分離、SG
 - **3コンテナで確認済み**: VXLAN往復、overlay受信/decap、MTU 1450、VNI不一致、
   未登録宛先、登録元と異なるVTEPのdrop
-- **未検証**: 物理ホスト2台、暗号学的ホスト認証、実TAP + Cloud Hypervisor
+- **実VMで確認済み**: Cloud Hypervisor v53.0 + Ubuntu Noble、UEFI/cloud-init、virtio-net/TAP、
+  host↔VM通信、SG許可、guest内で追加した偽装IPv4のdrop（6項目）
+- **未検証**: 物理ホスト2台、暗号学的ホスト認証、物理NICを含むbridge、Talos、
+  複数VM、エージェント停止後のVM生存
 
 単一ホスト: `sudo -E env "PATH=$PATH" ./test/netns-test.sh`
 
 2ホスト相当: `./test/vxlan-e2e-test.sh`
+
+実VM + TAP: `./test/cloud-hypervisor-tap-container-test.sh`
 
 ### 踏んだハマりどころ
 

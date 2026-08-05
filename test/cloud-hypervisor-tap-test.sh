@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Cloud Hypervisorの本物のvirtio-net/TAPをvmswitchへ接続する統合テスト。
+# rootで実行する。ホストを直接変更したくない場合はcontainer wrapperを使う:
+#
+#   ./test/cloud-hypervisor-tap-container-test.sh
+
+set -euo pipefail
+
+BIN=${BIN:-./target/release/vmswitch}
+WORK_DIR=${WORK_DIR:-/var/tmp/iaas-poc-cloud-hypervisor}
+CACHE_DIR="$WORK_DIR/cache"
+mkdir -p "$CACHE_DIR"
+RUN_DIR=$(mktemp -d "$WORK_DIR/run.XXXXXX")
+
+BRIDGE=br-iaas
+TAP=tap-vm001
+HOST_IP=172.30.0.1
+VM_IP=172.30.0.11
+VM_MAC=52:54:00:00:00:11
+VM_ID=1
+TENANT=7
+
+UBUNTU_IMAGE=noble-server-cloudimg-amd64.img
+UBUNTU_BASE_URL=https://cloud-images.ubuntu.com/noble/current
+FIRMWARE_URL=https://github.com/cloud-hypervisor/edk2/releases/download/ch-1e1b96f126/CLOUDHV.fd
+FIRMWARE_SHA256=9fb511fc0dd423d90a79615a90a8ace9b9e078b4a115ea2c459e0ac2f4e60218
+
+CH_PID=""
+pass=0
+fail=0
+ok() { echo -e "  \033[32mPASS\033[0m $*"; pass=$((pass + 1)); }
+ng() { echo -e "  \033[31mFAIL\033[0m $*"; fail=$((fail + 1)); }
+info() { echo -e "\033[36m==\033[0m $*"; }
+
+cleanup() {
+  status=$?
+  if [ -n "$CH_PID" ] && kill -0 "$CH_PID" 2>/dev/null; then
+    kill "$CH_PID" 2>/dev/null || true
+    wait "$CH_PID" 2>/dev/null || true
+  fi
+  ip link del "$TAP" 2>/dev/null || true
+  ip link del "$BRIDGE" 2>/dev/null || true
+  rm -rf /sys/fs/bpf/vmswitch 2>/dev/null || true
+  if [[ "$RUN_DIR" == "$WORK_DIR"/run.* ]]; then
+    rm -rf "$RUN_DIR"
+  fi
+  return "$status"
+}
+trap cleanup EXIT
+
+counter() {
+  "$BIN" stats | awk -v key="$1" '$1 == key { print $2 }'
+}
+
+assert_increased() {
+  name=$1
+  before=$2
+  after=$3
+  if [ "$after" -gt "$before" ]; then
+    ok "$name ($before -> $after)"
+  else
+    ng "$name ($before -> $after)"
+  fi
+}
+
+require_command() {
+  command -v "$1" >/dev/null || { echo "$1 が必要です"; exit 1; }
+}
+
+download_firmware() {
+  firmware="$CACHE_DIR/CLOUDHV.fd"
+  if [ ! -f "$firmware" ] || ! echo "$FIRMWARE_SHA256  $firmware" | sha256sum -c - >/dev/null 2>&1; then
+    rm -f "$firmware"
+    curl -fL "$FIRMWARE_URL" -o "$firmware.part"
+    echo "$FIRMWARE_SHA256  $firmware.part" | sha256sum -c - >/dev/null
+    mv "$firmware.part" "$firmware"
+  fi
+  echo "$firmware"
+}
+
+download_ubuntu_image() {
+  image="$CACHE_DIR/$UBUNTU_IMAGE"
+  sums="$RUN_DIR/SHA256SUMS"
+  curl -fsSL "$UBUNTU_BASE_URL/SHA256SUMS" -o "$sums"
+  expected=$(awk -v name="$UBUNTU_IMAGE" '{ file=$2; sub(/^\*/, "", file); if (file == name) print $1 }' "$sums")
+  [ -n "$expected" ] || { echo "$UBUNTU_IMAGE のchecksumが見つかりません"; exit 1; }
+
+  if [ ! -f "$image" ] || ! echo "$expected  $image" | sha256sum -c - >/dev/null 2>&1; then
+    rm -f "$image"
+    curl -fL "$UBUNTU_BASE_URL/$UBUNTU_IMAGE" -o "$image.part"
+    echo "$expected  $image.part" | sha256sum -c - >/dev/null
+    mv "$image.part" "$image"
+  fi
+  echo "$image"
+}
+
+[ "$(id -u)" -eq 0 ] || { echo "rootで実行してください"; exit 1; }
+[ -c /dev/kvm ] || { echo "/dev/kvmがありません"; exit 1; }
+[ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "/dev/kvmを読み書きできません"; exit 1; }
+[ -x "$BIN" ] || { echo "$BINがありません"; exit 1; }
+
+for cmd in cloud-hypervisor curl ip mkdosfs mcopy mountpoint ping qemu-img sshpass; do
+  require_command "$cmd"
+done
+
+mkdir -p /sys/fs/bpf
+mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf
+
+info "Cloud Hypervisor firmwareとUbuntu Noble imageを準備"
+FIRMWARE=$(download_firmware)
+SOURCE_IMAGE=$(download_ubuntu_image)
+GUEST_DISK="$RUN_DIR/ubuntu-noble.raw"
+qemu-img convert -p -f qcow2 -O raw "$SOURCE_IMAGE" "$GUEST_DISK"
+
+info "cloud-init seedを作成"
+cat >"$RUN_DIR/meta-data" <<EOF
+instance-id: iaas-poc-vm001
+local-hostname: iaas-vm001
+EOF
+
+cat >"$RUN_DIR/user-data" <<'EOF'
+#cloud-config
+password: cloud123
+chpasswd:
+  expire: false
+ssh_pwauth: true
+EOF
+
+cat >"$RUN_DIR/network-config" <<EOF
+version: 2
+ethernets:
+  vmnic:
+    match:
+      macaddress: "$VM_MAC"
+    set-name: eth0
+    addresses:
+      - $VM_IP/24
+EOF
+
+SEED_DISK="$RUN_DIR/cloud-init.img"
+mkdosfs -n CIDATA -C "$SEED_DISK" 8192 >/dev/null
+mcopy -oi "$SEED_DISK" "$RUN_DIR/user-data" ::user-data
+mcopy -oi "$SEED_DISK" "$RUN_DIR/meta-data" ::meta-data
+mcopy -oi "$SEED_DISK" "$RUN_DIR/network-config" ::network-config
+
+info "bridge、TAP、eBPF policyを作成"
+ip link add "$BRIDGE" type bridge
+ip addr add "$HOST_IP/24" dev "$BRIDGE"
+ip link set "$BRIDGE" up
+ip tuntap add dev "$TAP" mode tap
+ip link set "$TAP" master "$BRIDGE"
+ip link set "$TAP" up
+
+rm -rf /sys/fs/bpf/vmswitch
+"$BIN" attach --dev "$TAP"
+"$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant "$TENANT" --ip "$VM_IP" --mac "$VM_MAC"
+"$BIN" allow --vm-id "$VM_ID" --cidr "$HOST_IP/32"
+
+info "Cloud Hypervisor VMを起動"
+SERIAL_LOG="$RUN_DIR/serial.log"
+CH_LOG="$RUN_DIR/cloud-hypervisor.log"
+cloud-hypervisor \
+  --api-socket "$RUN_DIR/api.sock" \
+  --firmware "$FIRMWARE" \
+  --disk path="$GUEST_DISK" path="$SEED_DISK" \
+  --cpus boot=2 \
+  --memory size=1024M \
+  --net tap="$TAP",mac="$VM_MAC" \
+  --serial file="$SERIAL_LOG" \
+  --console off \
+  >"$CH_LOG" 2>&1 &
+CH_PID=$!
+
+SSH=(sshpass -p cloud123 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=2 ubuntu@"$VM_IP")
+ready=false
+for _ in $(seq 1 180); do
+  if ! kill -0 "$CH_PID" 2>/dev/null; then
+    echo "Cloud Hypervisorが終了しました"
+    cat "$CH_LOG"
+    tail -100 "$SERIAL_LOG" 2>/dev/null || true
+    exit 1
+  fi
+  if "${SSH[@]}" true >/dev/null 2>&1; then
+    ready=true
+    break
+  fi
+  sleep 1
+done
+[ "$ready" = true ] || {
+  echo "VMのSSH起動を180秒待ちましたがtimeoutしました"
+  tail -100 "$SERIAL_LOG" 2>/dev/null || true
+  exit 1
+}
+ok "Ubuntu VMが起動しSSH接続できる"
+
+info "T1: ホストからVMへping"
+before=$(counter rx_from_vm)
+if ping -c2 -W2 -q "$VM_IP" >/dev/null; then
+  ok "ホストからVMへ疎通した"
+else
+  ng "ホストからVMへのpingが失敗した"
+fi
+after=$(counter rx_from_vm)
+assert_increased "virtio-net/TAPからrx_from_vm" "$before" "$after"
+
+info "T2: VMからホストへSG許可済み通信"
+before=$(counter pass_uplink)
+if "${SSH[@]}" ping -c2 -W2 -q "$HOST_IP" >/dev/null; then
+  ok "VMからホストへ疎通した"
+else
+  ng "VMからホストへのpingが失敗した"
+fi
+after=$(counter pass_uplink)
+assert_increased "SG許可通信でpass_uplink" "$before" "$after"
+
+info "T3: 実VMからのIP spoofingをdrop"
+before=$(counter drop_spoof_ip)
+"${SSH[@]}" 'iface=$(ip -o -4 addr show | awk '\''$4 ~ /^172\.30\.0\.11\// {print $2}'\''); sudo ip addr add 172.30.0.66/24 dev "$iface"; ping -I 172.30.0.66 -c2 -W1 172.30.0.1 >/dev/null 2>&1 || true; sudo ip addr del 172.30.0.66/24 dev "$iface"'
+after=$(counter drop_spoof_ip)
+assert_increased "偽装IPをdrop" "$before" "$after"
+
+info "最終統計"
+"$BIN" stats
+echo
+echo "=============================="
+echo " PASS: $pass   FAIL: $fail"
+echo "=============================="
+[ "$fail" -eq 0 ]

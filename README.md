@@ -12,7 +12,10 @@ iaas-poc/
 ├── build.rs               # BPF の自動ビルド (clang -target bpf → llvm-strip -g)
 ├── test/netns-test.sh     # 単一ホスト検証ハーネス (要 root)
 ├── test/vxlan-e2e-test.sh # 3コンテナで2ホスト + 偽装VTEPを検証
-└── test/Dockerfile.vxlan-e2e
+├── test/cloud-hypervisor-tap-test.sh           # 実VM + TAP 統合テスト
+├── test/cloud-hypervisor-tap-container-test.sh # 上記を特権コンテナ内で実行
+├── test/Dockerfile.vxlan-e2e
+└── test/Dockerfile.cloud-hypervisor
 ```
 
 ## セットアップ
@@ -68,13 +71,15 @@ sudo ./target/release/vmswitch stats
 - Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 3 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
+- Cloud Hypervisor v53.0 + Ubuntu Noble の実VM/TAPテスト **6項目すべて通過**
 - IPv4/ARPアンチスプーフィング、ローカル/リモートのテナント分離、SG、VXLAN往復、MTU 1450、誤VNI、未登録宛先、偽装VTEPをカウンタで確認
+- 実VMの起動・SSH、host↔VM通信、SG許可、guest内からのIP偽装dropをカウンタで確認
 
 ### 未検証
 
 - 物理ホスト2台でのVXLAN end-to-end通信
 - 暗号学的なホスト認証（現在のVTEP照合はunderlay IPを信頼する）
-- 実際の TAP + Cloud Hypervisor を使った通信
+- 物理NICを含む実ホストbridge、Talosイメージ、VM複数台、エージェント停止後のVM生存
 
 実機で:
 
@@ -83,6 +88,10 @@ sudo -E env "PATH=$PATH" ./test/netns-test.sh
 
 # Docker上でHost A / Host B / 偽装Hostを作り、VXLANを一周させる
 ./test/vxlan-e2e-test.sh
+
+# /dev/kvm を使い、Cloud Hypervisor + Ubuntu VM + TAP + eBPFを一周させる
+# 初回は公式firmwareとUbuntu cloud imageを ~/.cache/iaas-poc/ 以下へ取得する
+./test/cloud-hypervisor-tap-container-test.sh
 ```
 
 ## ハマりどころ (この PoC で実際に踏んだもの)

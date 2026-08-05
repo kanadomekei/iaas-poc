@@ -1,0 +1,25 @@
+FROM ubuntu:24.04
+
+ARG CLOUD_HYPERVISOR_VERSION=v53.0
+ARG CLOUD_HYPERVISOR_SHA256=448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        dosfstools \
+        iproute2 \
+        iputils-ping \
+        mtools \
+        openssh-client \
+        qemu-utils \
+        sshpass \
+        util-linux \
+    && curl -fsSL \
+        "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CLOUD_HYPERVISOR_VERSION}/cloud-hypervisor-static" \
+        -o /usr/local/bin/cloud-hypervisor \
+    && echo "${CLOUD_HYPERVISOR_SHA256}  /usr/local/bin/cloud-hypervisor" | sha256sum -c - \
+    && chmod 0755 /usr/local/bin/cloud-hypervisor \
+    && rm -rf /var/lib/apt/lists/*
+
+CMD ["sleep", "infinity"]
