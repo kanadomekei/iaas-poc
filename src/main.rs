@@ -155,6 +155,26 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// 期待状態を検証し、同一directory内のrenameでatomicに更新する
+    WriteDesired {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// observe/reconcileを一定間隔で繰り返すノードエージェント
+    Agent {
+        #[arg(long)]
+        desired: PathBuf,
+        #[arg(long, default_value_t = 5000)]
+        interval_ms: u64,
+        /// テスト・診断用。省略時は無期限に実行する
+        #[arg(long)]
+        iterations: Option<u64>,
+        /// 1周期を1行のJSONとして出力する
+        #[arg(long)]
+        json: bool,
+    },
     /// (デバッグ) 埋め込まれた BPF オブジェクトを書き出す
     DumpObj {
         #[arg(long, default_value = "/tmp/embedded.bpf.o")]
@@ -189,6 +209,13 @@ fn main() -> Result<()> {
             apply,
             json,
         } => cmd_reconcile(&desired, apply, json),
+        Cmd::WriteDesired { from, out } => cmd_write_desired(&from, &out),
+        Cmd::Agent {
+            desired,
+            interval_ms,
+            iterations,
+            json,
+        } => cmd_agent(&desired, interval_ms, iterations, json),
         Cmd::DumpObj { out } => {
             std::fs::write(&out, BPF_OBJ)?;
             println!("wrote {} bytes to {out}", BPF_OBJ.len());
@@ -205,13 +232,13 @@ struct ObservedBpfVm {
     mac: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DesiredState {
     vms: Vec<DesiredVm>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DesiredVm {
     vm_id: String,
@@ -237,6 +264,14 @@ struct ReconcileReport {
     converged: bool,
     changes: Vec<ReconcileChange>,
     blockers: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentTick {
+    iteration: u64,
+    converged: bool,
+    report: Option<ReconcileReport>,
+    error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -685,14 +720,23 @@ fn reconcile(desired: &DesiredState, observed: &[ObservedVm], apply: bool) -> Re
     }
 }
 
-fn cmd_reconcile(desired_path: &std::path::Path, apply: bool, json: bool) -> Result<()> {
+fn load_desired_state(desired_path: &std::path::Path) -> Result<DesiredState> {
     let bytes = std::fs::read(desired_path)
         .with_context(|| format!("read desired state {}", desired_path.display()))?;
     let desired: DesiredState = serde_json::from_slice(&bytes)
         .with_context(|| format!("parse desired state {}", desired_path.display()))?;
     validate_desired_state(&desired)?;
+    Ok(desired)
+}
+
+fn reconcile_from_path(desired_path: &std::path::Path, apply: bool) -> Result<ReconcileReport> {
+    let desired = load_desired_state(desired_path)?;
     let observed = observe_vms()?;
-    let report = reconcile(&desired, &observed, apply);
+    Ok(reconcile(&desired, &observed, apply))
+}
+
+fn cmd_reconcile(desired_path: &std::path::Path, apply: bool, json: bool) -> Result<()> {
+    let report = reconcile_from_path(desired_path, apply)?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -718,6 +762,127 @@ fn cmd_reconcile(desired_path: &std::path::Path, apply: bool, json: bool) -> Res
             "reconcile is blocked by unsafe or missing resources"
         ))
     }
+}
+
+fn atomic_write_desired(from: &std::path::Path, out: &std::path::Path) -> Result<()> {
+    use std::io::Write;
+
+    let desired = load_desired_state(from)?;
+    let parent = out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = out
+        .file_name()
+        .ok_or_else(|| anyhow!("desired output must have a file name: {}", out.display()))?
+        .to_string_lossy();
+    let bytes = serde_json::to_vec_pretty(&desired)?;
+
+    let mut temporary = None;
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            attempt
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temporary = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("create temporary desired state"),
+        }
+    }
+    let (temporary_path, mut file) =
+        temporary.ok_or_else(|| anyhow!("could not allocate a temporary desired-state file"))?;
+
+    let result = (|| -> Result<()> {
+        file.write_all(&bytes)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        std::fs::rename(&temporary_path, out).with_context(|| {
+            format!(
+                "atomically replace {} with {}",
+                out.display(),
+                temporary_path.display()
+            )
+        })?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary_path);
+    }
+    result
+}
+
+fn cmd_write_desired(from: &std::path::Path, out: &std::path::Path) -> Result<()> {
+    atomic_write_desired(from, out)?;
+    println!("updated desired state {}", out.display());
+    Ok(())
+}
+
+fn cmd_agent(
+    desired_path: &std::path::Path,
+    interval_ms: u64,
+    iterations: Option<u64>,
+    json: bool,
+) -> Result<()> {
+    use std::io::Write;
+
+    if interval_ms == 0 {
+        return Err(anyhow!("--interval-ms must be greater than zero"));
+    }
+    if iterations == Some(0) {
+        return Err(anyhow!("--iterations must be greater than zero"));
+    }
+
+    let mut iteration = 0u64;
+    loop {
+        iteration += 1;
+        let tick = match reconcile_from_path(desired_path, true) {
+            Ok(report) => AgentTick {
+                iteration,
+                converged: report.converged,
+                report: Some(report),
+                error: None,
+            },
+            Err(error) => AgentTick {
+                iteration,
+                converged: false,
+                report: None,
+                error: Some(format!("{error:#}")),
+            },
+        };
+
+        if json {
+            println!("{}", serde_json::to_string(&tick)?);
+        } else if let Some(error) = &tick.error {
+            println!("iteration={} error={error}", tick.iteration);
+        } else {
+            let report = tick.report.as_ref().expect("report exists without error");
+            println!(
+                "iteration={} converged={} changes={} blockers={}",
+                tick.iteration,
+                tick.converged,
+                report.changes.len(),
+                report.blockers.len()
+            );
+        }
+        std::io::stdout().flush()?;
+
+        if iterations.is_some_and(|limit| iteration >= limit) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(interval_ms));
+    }
+    Ok(())
 }
 
 fn ifindex_of(dev: &str) -> Result<u32> {
@@ -934,6 +1099,17 @@ fn cmd_stats() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn test_directory(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "vmswitch-{name}-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
 
     #[test]
     fn parses_mac_address() {
@@ -1123,5 +1299,34 @@ mod tests {
             tap: "tap-vm002".to_owned(),
         });
         assert!(validate_desired_state(&desired).is_err());
+    }
+
+    #[test]
+    fn desired_state_update_is_validated_and_atomic() {
+        let directory = test_directory("atomic-desired");
+        std::fs::create_dir(&directory).unwrap();
+        let source = directory.join("source.json");
+        let output = directory.join("desired.json");
+        std::fs::write(
+            &source,
+            r#"{"vms":[{"vm_id":"vm001","dataplane_vm_id":1,"tenant_id":7,"ipv4":"172.30.0.11","mac":"52:54:00:00:00:11","tap":"tap-vm001"}]}"#,
+        )
+        .unwrap();
+
+        atomic_write_desired(&source, &output).unwrap();
+        let written: DesiredState =
+            serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+        assert_eq!(written.vms.len(), 1);
+
+        std::fs::write(&source, b"not-json").unwrap();
+        let before = std::fs::read(&output).unwrap();
+        assert!(atomic_write_desired(&source, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), before);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn agent_rejects_zero_interval_before_observing() {
+        assert!(cmd_agent(std::path::Path::new("/does/not/matter"), 0, None, false).is_err());
     }
 }

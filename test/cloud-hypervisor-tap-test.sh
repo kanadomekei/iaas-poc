@@ -32,6 +32,7 @@ FIRMWARE_SHA256=9fb511fc0dd423d90a79615a90a8ace9b9e078b4a115ea2c459e0ac2f4e60218
 
 CH_PID=""
 CH_UNIT="iaas-vm-vm001.service"
+AGENT_PID=""
 pass=0
 fail=0
 ok() { echo -e "  \033[32mPASS\033[0m $*"; pass=$((pass + 1)); }
@@ -40,6 +41,10 @@ info() { echo -e "\033[36m==\033[0m $*"; }
 
 cleanup() {
   status=$?
+  if [ -n "$AGENT_PID" ] && kill -0 "$AGENT_PID" 2>/dev/null; then
+    kill "$AGENT_PID" 2>/dev/null || true
+    wait "$AGENT_PID" 2>/dev/null || true
+  fi
   "$STOP_VM" vm001 2>/dev/null || true
   ip link del "$TAP" 2>/dev/null || true
   ip link del "$BRIDGE" 2>/dev/null || true
@@ -159,8 +164,9 @@ rm -rf /sys/fs/bpf/vmswitch
 "$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant "$TENANT" --ip "$VM_IP" --mac "$VM_MAC"
 "$BIN" allow --vm-id "$VM_ID" --cidr "$HOST_IP/32"
 
+DESIRED_SOURCE="$RUN_DIR/desired-source.json"
 DESIRED_STATE="$RUN_DIR/desired.json"
-cat >"$DESIRED_STATE" <<EOF
+cat >"$DESIRED_SOURCE" <<EOF
 {
   "vms": [
     {
@@ -174,6 +180,18 @@ cat >"$DESIRED_STATE" <<EOF
   ]
 }
 EOF
+"$BIN" write-desired --from "$DESIRED_SOURCE" --out "$DESIRED_STATE" >/dev/null
+
+DESIRED_BEFORE=$(sha256sum "$DESIRED_STATE" | awk '{print $1}')
+echo 'not-json' >"$RUN_DIR/invalid-desired.json"
+if ! "$BIN" write-desired \
+  --from "$RUN_DIR/invalid-desired.json" \
+  --out "$DESIRED_STATE" >/dev/null 2>&1 \
+  && [ "$(sha256sum "$DESIRED_STATE" | awk '{print $1}')" = "$DESIRED_BEFORE" ]; then
+  ok "不正な期待状態は拒否し、既存ファイルを保持した"
+else
+  ng "不正な期待状態で既存ファイルが変化した"
+fi
 
 info "Cloud Hypervisor VMをtransient serviceとして起動"
 SERIAL_LOG="$RUN_DIR/serial.log"
@@ -292,38 +310,50 @@ before=$(counter drop_spoof_ip)
 after=$(counter drop_spoof_ip)
 assert_increased "偽装IPをdrop" "$before" "$after"
 
-info "T4: eBPF登録driftを検出して期待状態へ修復"
-"$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant 99 --ip "$VM_IP" --mac "$VM_MAC" >/dev/null
-DRIFT_REPORT=$("$BIN" reconcile --desired "$DESIRED_STATE" --json)
-if jq -e \
-  '(.converged | not)
-   and (.changes | length == 1)
-   and .changes[0].resource == "bpf_vm_registration"
-   and (.changes[0].applied | not)
-   and (.changes[0].reason | contains("tenant=99"))
-   and (.blockers | length == 0)' \
-  <<<"$DRIFT_REPORT" >/dev/null; then
-  ok "dry-run reconcileがtenant driftを検出した"
+info "T4: 常駐agentが後から発生したeBPF登録driftを自動修復"
+AGENT_LOG="$RUN_DIR/agent.jsonl"
+"$BIN" agent \
+  --desired "$DESIRED_STATE" \
+  --interval-ms 200 \
+  --iterations 20 \
+  --json >"$AGENT_LOG" &
+AGENT_PID=$!
+
+agent_ready=false
+for _ in $(seq 1 50); do
+  if [ -f "$AGENT_LOG" ] && [ "$(wc -l <"$AGENT_LOG")" -ge 2 ]; then
+    agent_ready=true
+    break
+  fi
+  sleep 0.1
+done
+if [ "$agent_ready" = true ] && jq -s -e 'length >= 2 and all(.[]; .error == null)' "$AGENT_LOG" >/dev/null; then
+  ok "agentが正常状態を複数周期reconcileした"
 else
-  ng "dry-run reconcileがtenant driftを検出できない"
-  echo "$DRIFT_REPORT"
+  ng "agentが継続reconcileを開始できない"
+  cat "$AGENT_LOG" 2>/dev/null || true
 fi
 
-APPLY_REPORT=$("$BIN" reconcile --desired "$DESIRED_STATE" --apply --json)
+"$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant 99 --ip "$VM_IP" --mac "$VM_MAC" >/dev/null
+wait "$AGENT_PID"
+AGENT_PID=""
 REPAIRED_JSON=$("$BIN" observe --json)
-if jq -e \
-  '.converged
-   and (.changes | length == 1)
-   and .changes[0].applied
-   and (.blockers | length == 0)' \
-  <<<"$APPLY_REPORT" >/dev/null \
+if jq -s -e \
+  'any(.[];
+     .report != null
+     and .report.converged
+     and any(.report.changes[]?;
+       .resource == "bpf_vm_registration"
+       and .applied
+       and (.reason | contains("tenant=99"))))' \
+  "$AGENT_LOG" >/dev/null \
   && jq -e \
     '.[0].taps[0].bpf_vm.tenant_id == 7 and .[0].issues == []' \
     <<<"$REPAIRED_JSON" >/dev/null; then
-  ok "apply reconcileがeBPF登録をtenant=7へ修復した"
+  ok "常駐agentが後発のtenant driftをtenant=7へ修復した"
 else
-  ng "apply reconcileがeBPF登録を修復できない"
-  echo "$APPLY_REPORT"
+  ng "常駐agentがeBPF登録を修復できない"
+  cat "$AGENT_LOG"
   echo "$REPAIRED_JSON"
 fi
 
