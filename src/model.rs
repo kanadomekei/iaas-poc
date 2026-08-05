@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::volume::{DesiredVolume, ReconcileChange as VolumeReconcileChange};
+use serde::{Deserialize, Serialize};
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct ObservedBpfVm {
+    pub(crate) vm_id: u32,
+    pub(crate) tenant_id: u32,
+    pub(crate) ipv4: Ipv4Addr,
+    pub(crate) mac: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) volumes: Vec<DesiredVolume>,
+    pub(crate) vms: Vec<DesiredVm>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredVm {
+    pub(crate) vm_id: String,
+    pub(crate) dataplane_vm_id: u32,
+    pub(crate) tenant_id: u32,
+    pub(crate) ipv4: Ipv4Addr,
+    pub(crate) mac: String,
+    pub(crate) tap: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) egress_allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) launch: Option<DesiredLaunch>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredLaunch {
+    pub(crate) cloud_hypervisor: PathBuf,
+    pub(crate) firmware: PathBuf,
+    pub(crate) disks: Vec<DesiredDisk>,
+    pub(crate) bridge: String,
+    pub(crate) cpus: u16,
+    pub(crate) memory_mib: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredDisk {
+    pub(crate) path: PathBuf,
+    #[serde(default)]
+    pub(crate) readonly: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ReconcileChange {
+    pub(crate) vm_id: String,
+    pub(crate) resource: &'static str,
+    pub(crate) tap: String,
+    pub(crate) reason: String,
+    pub(crate) applied: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ReconcileReport {
+    pub(crate) apply: bool,
+    pub(crate) converged: bool,
+    pub(crate) changes: Vec<ReconcileChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) volume_changes: Vec<VolumeReconcileChange>,
+    pub(crate) blockers: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct AgentTick {
+    pub(crate) iteration: u64,
+    pub(crate) converged: bool,
+    pub(crate) report: Option<ReconcileReport>,
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ObservedTap {
+    pub(crate) name: String,
+    pub(crate) exists: bool,
+    pub(crate) ifindex: Option<u32>,
+    pub(crate) operstate: Option<String>,
+    pub(crate) bpf_vm: Option<ObservedBpfVm>,
+    pub(crate) tc_from_vm_attached: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tc_observation_error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ObservedVm {
+    pub(crate) vm_id: String,
+    pub(crate) unit: String,
+    pub(crate) active_state: String,
+    pub(crate) sub_state: String,
+    pub(crate) main_pid: u32,
+    pub(crate) api_socket: Option<String>,
+    pub(crate) api_responding: bool,
+    pub(crate) taps: Vec<ObservedTap>,
+    pub(crate) issues: Vec<String>,
+}
+
+impl ObservedVm {
+    pub(crate) fn healthy(&self) -> bool {
+        self.issues.is_empty()
+    }
+}

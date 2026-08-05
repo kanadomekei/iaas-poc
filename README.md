@@ -8,7 +8,11 @@ iaas-poc/
 ├── flake.nix              # nix devShell (clang/bpftool/libbpf/rust/iproute2)
 ├── bpf/vmswitch.bpf.c     # データプレーン (eBPF, C)
 ├── bpf/vmlinux.h          # bpftool btf dump から生成
-├── src/main.rs            # ローダ + 制御プレーン (Rust, aya)
+├── src/main.rs            # VM/eBPF観測・reconcileと全体の調停
+├── src/cli.rs             # CLI定義とパーステスト
+├── src/command.rs         # 外部command・systemd共通処理
+├── src/model.rs           # desired/observed/reconcileのデータ型
+├── src/volume.rs          # ublk volumeの型・観測・provision・復旧
 ├── build.rs               # BPF の自動ビルド (clang -target bpf → llvm-strip -g)
 ├── scripts/start-cloud-hypervisor.sh # systemd transient serviceでVM起動
 ├── scripts/stop-cloud-hypervisor.sh  # VM停止
