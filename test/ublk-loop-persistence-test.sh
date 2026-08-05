@@ -8,6 +8,7 @@ set -euo pipefail
 
 RUBLK=${RUBLK:-rublk}
 DEVICE_ID=${DEVICE_ID:-0}
+BUFFERED_IO=${BUFFERED_IO:-false}
 DEVICE="/dev/ublkb${DEVICE_ID}"
 CREATED_WORK_DIR=false
 if [[ -z ${WORK_DIR+x} ]]; then
@@ -52,10 +53,14 @@ trap cleanup EXIT
 start_target() {
   round=$1
   log_file="$WORK_DIR/rublk-$round.log"
-  "$RUBLK" add loop \
+  loop_args=(add loop \
     --number "$DEVICE_ID" \
     --file "$BACKING_FILE" \
-    --foreground >"$log_file" 2>&1 &
+    --foreground)
+  if [[ "$BUFFERED_IO" == true ]]; then
+    loop_args+=(--buffered-io)
+  fi
+  "$RUBLK" "${loop_args[@]}" >"$log_file" 2>&1 &
   PROCESS_PID=$!
 
   for _ in $(seq 1 50); do
@@ -74,6 +79,10 @@ start_target() {
 }
 
 [[ "$(id -u)" -eq 0 ]] || { echo "rootで実行してください" >&2; exit 1; }
+[[ "$BUFFERED_IO" == true || "$BUFFERED_IO" == false ]] || {
+  echo "BUFFERED_IOはtrueまたはfalseで指定してください" >&2
+  exit 1
+}
 for cmd in "$RUBLK" cmp dd fallocate modprobe; do
   require_command "$cmd"
 done
