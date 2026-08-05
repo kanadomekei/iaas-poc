@@ -591,6 +591,8 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
     let mut vm_ids = std::collections::HashSet::new();
     let mut dataplane_ids = std::collections::HashSet::new();
     let mut taps = std::collections::HashSet::new();
+    let mut ipv4s = std::collections::HashSet::new();
+    let mut macs = std::collections::HashSet::new();
     for vm in &desired.vms {
         if !valid_vm_id(&vm.vm_id) {
             return Err(anyhow!("invalid desired vm_id: {}", vm.vm_id));
@@ -598,7 +600,7 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
         if !valid_tap_name(&vm.tap) {
             return Err(anyhow!("invalid desired TAP name: {}", vm.tap));
         }
-        parse_mac(&vm.mac).with_context(|| format!("invalid MAC for {}", vm.vm_id))?;
+        let mac = parse_mac(&vm.mac).with_context(|| format!("invalid MAC for {}", vm.vm_id))?;
         if !vm_ids.insert(&vm.vm_id) {
             return Err(anyhow!("duplicate desired vm_id: {}", vm.vm_id));
         }
@@ -610,6 +612,12 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
         }
         if !taps.insert(&vm.tap) {
             return Err(anyhow!("duplicate desired TAP: {}", vm.tap));
+        }
+        if !ipv4s.insert(vm.ipv4) {
+            return Err(anyhow!("duplicate desired IPv4: {}", vm.ipv4));
+        }
+        if !macs.insert(mac) {
+            return Err(anyhow!("duplicate desired MAC: {}", vm.mac));
         }
     }
     Ok(())
@@ -1288,6 +1296,30 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_keeps_other_vm_drift_repairable_when_one_is_missing() {
+        let mut desired = desired_fixture();
+        desired.vms.insert(
+            0,
+            DesiredVm {
+                vm_id: "vm002".to_owned(),
+                dataplane_vm_id: 2,
+                tenant_id: 7,
+                ipv4: Ipv4Addr::new(172, 30, 0, 12),
+                mac: "52:54:00:00:00:12".to_owned(),
+                tap: "tap-vm002".to_owned(),
+            },
+        );
+
+        let report = reconcile(&desired, &observed_fixture(99), false);
+        assert!(!report.converged);
+        assert_eq!(report.blockers.len(), 1);
+        assert!(report.blockers[0].contains("vm002"));
+        assert_eq!(report.changes.len(), 1);
+        assert_eq!(report.changes[0].vm_id, "vm001");
+        assert!(report.changes[0].reason.contains("tenant=99"));
+    }
+
+    #[test]
     fn desired_state_rejects_duplicate_identity() {
         let mut desired = desired_fixture();
         desired.vms.push(DesiredVm {
@@ -1298,6 +1330,24 @@ mod tests {
             mac: "52:54:00:00:00:12".to_owned(),
             tap: "tap-vm002".to_owned(),
         });
+        assert!(validate_desired_state(&desired).is_err());
+    }
+
+    #[test]
+    fn desired_state_rejects_duplicate_network_identity() {
+        let mut desired = desired_fixture();
+        desired.vms.push(DesiredVm {
+            vm_id: "vm002".to_owned(),
+            dataplane_vm_id: 2,
+            tenant_id: 7,
+            ipv4: Ipv4Addr::new(172, 30, 0, 11),
+            mac: "52:54:00:00:00:12".to_owned(),
+            tap: "tap-vm002".to_owned(),
+        });
+        assert!(validate_desired_state(&desired).is_err());
+
+        desired.vms[1].ipv4 = Ipv4Addr::new(172, 30, 0, 12);
+        desired.vms[1].mac = "52:54:00:00:00:11".to_owned();
         assert!(validate_desired_state(&desired).is_err());
     }
 

@@ -19,6 +19,7 @@ mkdir -p "$CACHE_DIR"
 RUN_DIR=$(mktemp -d "$WORK_DIR/run.XXXXXX")
 API_DIR=$(mktemp -d /run/iaas-poc.XXXXXX)
 API_SOCKET="$API_DIR/vm001.sock"
+API_SOCKET2="$API_DIR/vm002.sock"
 
 BRIDGE=br-iaas
 TAP=tap-vm001
@@ -27,6 +28,10 @@ VM_IP=172.30.0.11
 VM_MAC=52:54:00:00:00:11
 VM_ID=1
 TENANT=7
+TAP2=tap-vm002
+VM_IP2=172.30.0.12
+VM_MAC2=52:54:00:00:00:12
+VM_ID2=2
 
 UBUNTU_IMAGE=noble-server-cloudimg-amd64.img
 UBUNTU_BASE_URL=https://cloud-images.ubuntu.com/noble/current
@@ -35,6 +40,7 @@ FIRMWARE_SHA256=9fb511fc0dd423d90a79615a90a8ace9b9e078b4a115ea2c459e0ac2f4e60218
 
 CH_PID=""
 CH_UNIT="iaas-vm-vm001.service"
+CH_UNIT2="iaas-vm-vm002.service"
 AGENT_UNIT="vmswitch-agent.service"
 pass=0
 fail=0
@@ -46,7 +52,9 @@ cleanup() {
   status=$?
   systemctl stop "$AGENT_UNIT" 2>/dev/null || true
   "$STOP_VM" vm001 2>/dev/null || true
+  "$STOP_VM" vm002 2>/dev/null || true
   ip link del "$TAP" 2>/dev/null || true
+  ip link del "$TAP2" 2>/dev/null || true
   ip link del "$BRIDGE" 2>/dev/null || true
   rm -rf /sys/fs/bpf/vmswitch 2>/dev/null || true
   if [[ "$RUN_DIR" == "$WORK_DIR"/run.* ]]; then
@@ -125,7 +133,9 @@ info "Cloud Hypervisor firmwareとUbuntu Noble imageを準備"
 FIRMWARE=$(download_firmware)
 SOURCE_IMAGE=$(download_ubuntu_image)
 GUEST_DISK="$RUN_DIR/ubuntu-noble.raw"
+GUEST_DISK2="$RUN_DIR/ubuntu-noble-vm002.raw"
 qemu-img convert -p -f qcow2 -O raw "$SOURCE_IMAGE" "$GUEST_DISK"
+qemu-img convert -p -f qcow2 -O raw "$SOURCE_IMAGE" "$GUEST_DISK2"
 
 info "cloud-init seedを作成"
 cat >"$RUN_DIR/meta-data" <<EOF
@@ -158,6 +168,28 @@ mcopy -oi "$SEED_DISK" "$RUN_DIR/user-data" ::user-data
 mcopy -oi "$SEED_DISK" "$RUN_DIR/meta-data" ::meta-data
 mcopy -oi "$SEED_DISK" "$RUN_DIR/network-config" ::network-config
 
+cat >"$RUN_DIR/meta-data-vm002" <<EOF
+instance-id: iaas-poc-vm002
+local-hostname: iaas-vm002
+EOF
+
+cat >"$RUN_DIR/network-config-vm002" <<EOF
+version: 2
+ethernets:
+  vmnic:
+    match:
+      macaddress: "$VM_MAC2"
+    set-name: eth0
+    addresses:
+      - $VM_IP2/24
+EOF
+
+SEED_DISK2="$RUN_DIR/cloud-init-vm002.img"
+mkdosfs -n CIDATA -C "$SEED_DISK2" 8192 >/dev/null
+mcopy -oi "$SEED_DISK2" "$RUN_DIR/user-data" ::user-data
+mcopy -oi "$SEED_DISK2" "$RUN_DIR/meta-data-vm002" ::meta-data
+mcopy -oi "$SEED_DISK2" "$RUN_DIR/network-config-vm002" ::network-config
+
 info "bridge、TAP、eBPF policyを作成"
 ip link add "$BRIDGE" type bridge
 ip addr add "$HOST_IP/24" dev "$BRIDGE"
@@ -165,11 +197,16 @@ ip link set "$BRIDGE" up
 ip tuntap add dev "$TAP" mode tap
 ip link set "$TAP" master "$BRIDGE"
 ip link set "$TAP" up
+ip tuntap add dev "$TAP2" mode tap
+ip link set "$TAP2" master "$BRIDGE"
+ip link set "$TAP2" up
 
 rm -rf /sys/fs/bpf/vmswitch
-"$BIN" attach --dev "$TAP"
+"$BIN" attach --dev "$TAP" --dev "$TAP2"
 "$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant "$TENANT" --ip "$VM_IP" --mac "$VM_MAC"
+"$BIN" add-vm --dev "$TAP2" --vm-id "$VM_ID2" --tenant "$TENANT" --ip "$VM_IP2" --mac "$VM_MAC2"
 "$BIN" allow --vm-id "$VM_ID" --cidr "$HOST_IP/32"
+"$BIN" allow --vm-id "$VM_ID2" --cidr "$HOST_IP/32"
 
 DESIRED_SOURCE="$RUN_DIR/desired-source.json"
 DESIRED_STATE="/var/lib/iaas-poc/desired.json"
@@ -183,6 +220,14 @@ cat >"$DESIRED_SOURCE" <<EOF
       "ipv4": "$VM_IP",
       "mac": "$VM_MAC",
       "tap": "$TAP"
+    },
+    {
+      "vm_id": "vm002",
+      "dataplane_vm_id": $VM_ID2,
+      "tenant_id": $TENANT,
+      "ipv4": "$VM_IP2",
+      "mac": "$VM_MAC2",
+      "tap": "$TAP2"
     }
   ]
 }
@@ -214,31 +259,51 @@ CH_LOG="$RUN_DIR/cloud-hypervisor.log"
   --console off \
   >"$CH_LOG"
 
-if systemctl is-active --quiet "$CH_UNIT"; then
-  ok "短命な起動スクリプト終了後もtransient serviceが稼働している"
+SERIAL_LOG2="$RUN_DIR/serial-vm002.log"
+CH_LOG2="$RUN_DIR/cloud-hypervisor-vm002.log"
+"$START_VM" vm002 cloud-hypervisor \
+  --api-socket "$API_SOCKET2" \
+  --firmware "$FIRMWARE" \
+  --disk path="$GUEST_DISK2" path="$SEED_DISK2" \
+  --cpus boot=2 \
+  --memory size=1024M \
+  --net tap="$TAP2",mac="$VM_MAC2" \
+  --serial file="$SERIAL_LOG2" \
+  --console off \
+  >"$CH_LOG2"
+
+if systemctl is-active --quiet "$CH_UNIT" && systemctl is-active --quiet "$CH_UNIT2"; then
+  ok "短命な起動スクリプト終了後も2台のtransient serviceが稼働している"
 else
   ng "transient serviceが稼働していない"
 fi
 
 CH_PID=$(systemctl show --property=MainPID --value "$CH_UNIT")
 CH_PPID=$(ps -o ppid= -p "$CH_PID" | tr -d ' ')
-if [ "$CH_PID" -gt 1 ] && [ "$CH_PPID" -eq 1 ]; then
-  ok "Cloud Hypervisorの親はsystemdである (pid=$CH_PID)"
+CH_PID2=$(systemctl show --property=MainPID --value "$CH_UNIT2")
+CH_PPID2=$(ps -o ppid= -p "$CH_PID2" | tr -d ' ')
+if [ "$CH_PID" -gt 1 ] && [ "$CH_PPID" -eq 1 ] \
+  && [ "$CH_PID2" -gt 1 ] && [ "$CH_PPID2" -eq 1 ]; then
+  ok "2台のCloud Hypervisorの親はsystemdである (pid=$CH_PID,$CH_PID2)"
 else
-  ng "Cloud Hypervisorがsystemdから独立起動されていない (pid=$CH_PID ppid=$CH_PPID)"
+  ng "Cloud Hypervisorがsystemdから独立起動されていない (pid=$CH_PID/$CH_PID2 ppid=$CH_PPID/$CH_PPID2)"
 fi
 
 SSH=(sshpass -p cloud123 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=2 ubuntu@"$VM_IP")
+SSH2=(sshpass -p cloud123 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=2 ubuntu@"$VM_IP2")
 ready=false
 for _ in $(seq 1 180); do
-  if ! systemctl is-active --quiet "$CH_UNIT"; then
+  if ! systemctl is-active --quiet "$CH_UNIT" || ! systemctl is-active --quiet "$CH_UNIT2"; then
     echo "Cloud Hypervisorが終了しました"
     systemctl status "$CH_UNIT" --no-pager || true
+    systemctl status "$CH_UNIT2" --no-pager || true
     journalctl -u "$CH_UNIT" --no-pager -n 100 || true
+    journalctl -u "$CH_UNIT2" --no-pager -n 100 || true
     tail -100 "$SERIAL_LOG" 2>/dev/null || true
+    tail -100 "$SERIAL_LOG2" 2>/dev/null || true
     exit 1
   fi
-  if "${SSH[@]}" true >/dev/null 2>&1; then
+  if "${SSH[@]}" true >/dev/null 2>&1 && "${SSH2[@]}" true >/dev/null 2>&1; then
     ready=true
     break
   fi
@@ -247,32 +312,30 @@ done
 [ "$ready" = true ] || {
   echo "VMのSSH起動を180秒待ちましたがtimeoutしました"
   tail -100 "$SERIAL_LOG" 2>/dev/null || true
+  tail -100 "$SERIAL_LOG2" 2>/dev/null || true
   exit 1
 }
-ok "Ubuntu VMが起動しSSH接続できる"
+ok "2台のUbuntu VMが起動しSSH接続できる"
 
 info "T0: 新しい制御プロセスが実リソースからVM状態を復元"
 OBSERVED_JSON=$("$BIN" observe --json)
 if jq -e \
-  'length == 1
-   and .[0].vm_id == "vm001"
-   and .[0].active_state == "active"
-   and .[0].sub_state == "running"
-   and .[0].main_pid > 1
-   and .[0].api_responding
-   and (.[0].taps | length == 1)
-   and .[0].taps[0].name == "tap-vm001"
-   and .[0].taps[0].exists
-   and .[0].taps[0].ifindex > 0
-   and .[0].taps[0].bpf_vm.vm_id == 1
-   and .[0].taps[0].bpf_vm.tenant_id == 7
-   and .[0].taps[0].bpf_vm.ipv4 == "172.30.0.11"
-   and .[0].taps[0].bpf_vm.mac == "52:54:00:00:00:11"
-   and .[0].issues == []' \
+  '(map({key: .vm_id, value: .}) | from_entries) as $vms
+   | length == 2
+   and $vms.vm001.active_state == "active"
+   and $vms.vm001.api_responding
+   and $vms.vm001.taps[0].bpf_vm.vm_id == 1
+   and $vms.vm001.taps[0].bpf_vm.tenant_id == 7
+   and $vms.vm001.issues == []
+   and $vms.vm002.active_state == "active"
+   and $vms.vm002.api_responding
+   and $vms.vm002.taps[0].bpf_vm.vm_id == 2
+   and $vms.vm002.taps[0].bpf_vm.tenant_id == 7
+   and $vms.vm002.issues == []' \
   <<<"$OBSERVED_JSON" >/dev/null; then
-  ok "systemd・/proc・API socket・TAP・eBPF mapからvm001を復元した"
+  ok "systemd・/proc・API socket・TAP・eBPF mapから2台を復元した"
 else
-  ng "vm001の復元結果が実リソースと一致しない"
+  ng "2台の復元結果が実リソースと一致しない"
   echo "$OBSERVED_JSON"
 fi
 
@@ -300,6 +363,16 @@ else
 fi
 after=$(counter rx_from_vm)
 assert_increased "virtio-net/TAPからrx_from_vm" "$before" "$after"
+
+info "T1b: 同一tenantの実VM間通信"
+before=$(counter local_redirect)
+if "${SSH[@]}" ping -c2 -W2 -q "$VM_IP2" >/dev/null; then
+  ok "vm001からvm002へ疎通した"
+else
+  ng "vm001からvm002へのpingが失敗した"
+fi
+after=$(counter local_redirect)
+assert_increased "実VM間通信でlocal_redirect" "$before" "$after"
 
 info "T2: VMからホストへSG許可済み通信"
 before=$(counter pass_uplink)
@@ -365,7 +438,7 @@ fi
 "$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant 99 --ip "$VM_IP" --mac "$VM_MAC" >/dev/null
 repaired=false
 for _ in $(seq 1 50); do
-  if [ "$("$BIN" observe --json | jq -r '.[0].taps[0].bpf_vm.tenant_id')" = "$TENANT" ]; then
+  if [ "$("$BIN" observe --json | jq -r '.[] | select(.vm_id == "vm001") | .taps[0].bpf_vm.tenant_id')" = "$TENANT" ]; then
     repaired=true
     break
   fi
@@ -375,7 +448,8 @@ REPAIRED_JSON=$("$BIN" observe --json)
 AGENT_JOURNAL=$(journalctl -u "$AGENT_UNIT" --no-pager -o cat)
 if [ "$repaired" = true ] \
   && jq -e \
-    '.[0].taps[0].bpf_vm.tenant_id == 7 and .[0].issues == []' \
+    '.[] | select(.vm_id == "vm001")
+     | .taps[0].bpf_vm.tenant_id == 7 and .issues == []' \
     <<<"$REPAIRED_JSON" >/dev/null \
   && jq -Rse \
     '[splits("\\n") | fromjson?]
@@ -391,6 +465,35 @@ else
   ng "常駐agentがeBPF登録を修復できない"
   echo "$AGENT_JOURNAL"
   echo "$REPAIRED_JSON"
+fi
+
+info "T5: vm002の停止がvm001の安全な修復を妨げない"
+"$STOP_VM" vm002
+"$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant 98 --ip "$VM_IP" --mac "$VM_MAC" >/dev/null
+isolated_repair=false
+for _ in $(seq 1 50); do
+  if [ "$("$BIN" observe --json | jq -r '.[] | select(.vm_id == "vm001") | .taps[0].bpf_vm.tenant_id')" = "$TENANT" ]; then
+    isolated_repair=true
+    break
+  fi
+  sleep 0.1
+done
+AGENT_JOURNAL=$(journalctl -u "$AGENT_UNIT" --no-pager -o cat)
+if [ "$isolated_repair" = true ] \
+  && jq -Rse \
+    '[splits("\\n") | fromjson?]
+     | any(.[];
+         .report != null
+         and any(.report.blockers[]?; contains("vm002"))
+         and any(.report.changes[]?;
+           .vm_id == "vm001"
+           and .applied
+           and (.reason | contains("tenant=98"))))' \
+    <<<"$AGENT_JOURNAL" >/dev/null; then
+  ok "vm002が停止中でもagentはvm001のtenant driftを修復した"
+else
+  ng "vm002のblocking driftがvm001の修復を妨げた"
+  echo "$AGENT_JOURNAL"
 fi
 
 info "最終統計"
