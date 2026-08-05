@@ -260,6 +260,10 @@ fn observe() -> Vec<RunningVm> {
 RBDとの照合はストレージ実装時に追加する。これがあればエージェントはいつ殺されても
 現実から復帰できる。**後から足すのは非常に面倒。**
 
+`vmswitch reconcile --desired desired.json [--apply]`は完全な期待VM一覧と観測結果を比較する。
+稼働VM/API/TAPの欠落や余分なVMはblocking driftとして人間または上位制御プレーンへ返し、
+既存TAPのeBPF登録だけを安全な収束対象として自動修復する。
+
 ### ③ ID 体系
 
 後から変えられない。**同じ ID で串刺しにする**と `observe()` が書きやすい。
@@ -318,7 +322,7 @@ src/main.rs            ローダ + 制御プレーン（Rust, aya 0.13）
 build.rs               clang -target bpf → llvm-strip -g を cargo から自動実行
 test/netns-test.sh     実機検証ハーネス（要 root、12項目を自動判定）
 test/vxlan-e2e-test.sh 3コンテナで2ホスト + 偽装VTEPを再現（8項目）
-test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + systemd分離/状態復元（10項目）
+test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + 状態復元/reconcile（13項目）
 ```
 
 ### 実装済みの分離
@@ -339,7 +343,8 @@ test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + systemd分離/状�
   未登録宛先、登録元と異なるVTEPのdrop
 - **実VMで確認済み**: Cloud Hypervisor v53.0 + Ubuntu Noble、UEFI/cloud-init、virtio-net/TAP、
   transient serviceへのプロセス分離、起動スクリプト終了後の生存、systemd・`/proc`・API ping・
-  TAP・eBPF mapからの状態復元、host↔VM通信、SG許可、guest内で追加した偽装IPv4のdrop（10項目）
+  TAP・eBPF mapからの状態復元、tenant driftの検出・修復、host↔VM通信、SG許可、
+  guest内で追加した偽装IPv4のdrop（13項目）
 - **未検証**: 物理ホスト2台、暗号学的ホスト認証、物理NICを含むbridge、Talos、
   複数VM、RBD状態との照合
 
