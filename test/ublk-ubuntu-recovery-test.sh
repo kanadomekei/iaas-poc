@@ -18,9 +18,12 @@ VM_ID=${VM_ID:-ublk-ubuntu-recovery-test}
 BOOT_TIMEOUT_SECONDS=${BOOT_TIMEOUT_SECONDS:-300}
 RECOVERY_TIMEOUT_SECONDS=${RECOVERY_TIMEOUT_SECONDS:-60}
 RECOVERY_CYCLES=${RECOVERY_CYCLES:-3}
+RECOVERY_MODE=${RECOVERY_MODE:-manual}
+AGENT_INTERVAL_MS=${AGENT_INTERVAL_MS:-250}
 DEVICE="/dev/ublkb${DEVICE_ID}"
 VOLUME_UNIT="iaas-ublk-${VOLUME_ID}.service"
 VM_UNIT="iaas-vm-${VM_ID}.service"
+AGENT_UNIT="iaas-agent-${VM_ID}.service"
 WORK_ROOT=${WORK_ROOT:-/var/tmp/iaas-poc-ublk-ubuntu-recovery}
 CACHE_DIR=${CACHE_DIR:-/var/tmp/iaas-poc-cloud-hypervisor/cache}
 mkdir -p "$WORK_ROOT" "$CACHE_DIR"
@@ -40,9 +43,19 @@ FIRMWARE_SHA256=9fb511fc0dd423d90a79615a90a8ace9b9e078b4a115ea2c459e0ac2f4e60218
 FIRMWARE="$CACHE_DIR/CLOUDHV.fd"
 volume_owned=false
 vm_owned=false
+agent_owned=false
 
 cleanup() {
   status=$?
+  if [[ "$agent_owned" == true ]]; then
+    systemctl stop "$AGENT_UNIT" >/dev/null 2>&1 || true
+    systemctl reset-failed "$AGENT_UNIT" >/dev/null 2>&1 || true
+    for _ in $(seq 1 50); do
+      load_state=$(systemctl show --property=LoadState --value "$AGENT_UNIT" 2>/dev/null || true)
+      [[ -z "$load_state" || "$load_state" == not-found ]] && break
+      sleep 0.1
+    done
+  fi
   if [[ "$vm_owned" == true ]]; then
     "$ROOT_DIR/scripts/stop-cloud-hypervisor.sh" "$VM_ID" >/dev/null 2>&1 || true
   fi
@@ -60,19 +73,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for cmd in "$BIN" "$RUBLK" "$CLOUD_HYPERVISOR" awk curl date grep jq mcopy mkdosfs qemu-img realpath sha256sum systemctl tail; do
+for cmd in "$BIN" "$RUBLK" "$CLOUD_HYPERVISOR" awk curl date grep journalctl jq mcopy mkdosfs qemu-img realpath sha256sum systemctl systemd-run tail; do
   command -v "$cmd" >/dev/null || { echo "$cmd が必要です" >&2; exit 1; }
 done
-for value in "$BOOT_TIMEOUT_SECONDS" "$RECOVERY_TIMEOUT_SECONDS" "$RECOVERY_CYCLES"; do
+for value in "$BOOT_TIMEOUT_SECONDS" "$RECOVERY_TIMEOUT_SECONDS" "$RECOVERY_CYCLES" "$AGENT_INTERVAL_MS"; do
   [[ "$value" =~ ^[1-9][0-9]*$ ]] \
-    || { echo "timeoutとRECOVERY_CYCLESは正の整数にしてください" >&2; exit 1; }
+    || { echo "timeout、RECOVERY_CYCLES、AGENT_INTERVAL_MSは正の整数にしてください" >&2; exit 1; }
 done
+[[ "$RECOVERY_MODE" == manual || "$RECOVERY_MODE" == agent ]] \
+  || { echo "RECOVERY_MODEはmanualまたはagentにしてください" >&2; exit 1; }
 [[ -c /dev/kvm ]] || { echo "/dev/kvmがありません" >&2; exit 1; }
 [[ ! -e "$DEVICE" ]] || { echo "$DEVICE は既に存在します" >&2; exit 1; }
 [[ "$(systemctl show --property=LoadState --value "$VOLUME_UNIT" 2>/dev/null)" == not-found ]] \
   || { echo "$VOLUME_UNIT は既に存在します" >&2; exit 1; }
 [[ "$(systemctl show --property=LoadState --value "$VM_UNIT" 2>/dev/null)" == not-found ]] \
   || { echo "$VM_UNIT は既に存在します" >&2; exit 1; }
+[[ "$(systemctl show --property=LoadState --value "$AGENT_UNIT" 2>/dev/null)" == not-found ]] \
+  || { echo "$AGENT_UNIT は既に存在します" >&2; exit 1; }
 
 RUBLK=$(realpath "$(command -v "$RUBLK")")
 CLOUD_HYPERVISOR=$(realpath "$(command -v "$CLOUD_HYPERVISOR")")
@@ -222,43 +239,101 @@ done
   exit 1
 }
 
+if [[ "$RECOVERY_MODE" == agent ]]; then
+  echo "vmswitch agentを${AGENT_INTERVAL_MS}ms周期で起動"
+  agent_owned=true
+  systemd-run \
+    --unit="$AGENT_UNIT" \
+    --slice=iaas.slice \
+    --service-type=exec \
+    --collect \
+    --expand-environment=no \
+    --property=Restart=no \
+    --property=KillMode=mixed \
+    --property=TimeoutStopSec=10s \
+    --description="IaaS automatic ublk recovery test agent" \
+    -- "$BIN" agent \
+    --desired "$DESIRED" \
+    --interval-ms "$AGENT_INTERVAL_MS" \
+    --json >/dev/null
+  systemctl is-active --quiet "$AGENT_UNIT"
+fi
+
 CURRENT_PID=$(systemctl show --property=MainPID --value "$VOLUME_UNIT")
 [[ "$CURRENT_PID" -gt 0 ]] || { echo "$VOLUME_UNIT has no MainPID" >&2; exit 1; }
 MAX_RECOVERY_MS=0
 
 for cycle in $(seq 1 "$RECOVERY_CYCLES"); do
   echo "recovery cycle $cycle/$RECOVERY_CYCLES: rublk MainPID $CURRENT_PID をSIGKILL"
+  BASELINE_HEARTBEAT=$(latest_heartbeat)
+  QUIESCED_OBSERVED=false
   RECOVERY_STARTED_MS=$(date +%s%3N)
   systemctl kill --kill-whom=main --signal=SIGKILL "$VOLUME_UNIT"
   for _ in $(seq 1 100); do
-    "$RUBLK" list --number "$DEVICE_ID" 2>/dev/null | grep -q 'state QUIESCED' && break
+    if "$RUBLK" list --number "$DEVICE_ID" 2>/dev/null | grep -q 'state QUIESCED'; then
+      QUIESCED_OBSERVED=true
+      break
+    fi
+    if [[ "$RECOVERY_MODE" == agent ]]; then
+      observed_pid=$(systemctl show --property=MainPID --value "$VOLUME_UNIT" 2>/dev/null || true)
+      if [[ "$observed_pid" =~ ^[1-9][0-9]*$ && "$observed_pid" -ne "$CURRENT_PID" ]]; then
+        break
+      fi
+    fi
     sleep 0.1
   done
-  "$RUBLK" list --number "$DEVICE_ID" | grep -q 'state QUIESCED'
-  systemctl is-active --quiet "$VM_UNIT"
-  QUIESCED_HEARTBEAT=$(latest_heartbeat)
-  echo "device state: QUIESCED, guest heartbeat: $QUIESCED_HEARTBEAT"
-
-  echo "reconcile --applyでublk volumeを復旧"
-  if ! RECOVER_REPORT=$("$BIN" reconcile --desired "$DESIRED" --apply --json); then
-    jq . <<<"$RECOVER_REPORT" >&2 || echo "$RECOVER_REPORT" >&2
+  if [[ "$RECOVERY_MODE" == manual && "$QUIESCED_OBSERVED" != true ]]; then
+    echo "device did not remain QUIESCED for manual recovery" >&2
+    "$RUBLK" list --number "$DEVICE_ID" >&2 || true
     exit 1
   fi
-  jq -e '.blockers == [] and .volume_changes[0].applied == true' \
-    <<<"$RECOVER_REPORT" >/dev/null
-  "$RUBLK" list --number "$DEVICE_ID" | grep -q 'state LIVE'
-  systemctl is-active --quiet "$VOLUME_UNIT"
+  systemctl is-active --quiet "$VM_UNIT"
+  if [[ "$QUIESCED_OBSERVED" == true ]]; then
+    BASELINE_HEARTBEAT=$(latest_heartbeat)
+    echo "device state observed: QUIESCED, guest heartbeat: $BASELINE_HEARTBEAT"
+  else
+    echo "agent recovered before QUIESCED poll, pre-failure heartbeat: $BASELINE_HEARTBEAT"
+  fi
 
-  NEXT_PID=$(systemctl show --property=MainPID --value "$VOLUME_UNIT")
-  [[ "$NEXT_PID" -gt 0 && "$NEXT_PID" -ne "$CURRENT_PID" ]] || {
-    echo "reconcile recovery has no new rublk MainPID" >&2
+  if [[ "$RECOVERY_MODE" == manual ]]; then
+    echo "reconcile --applyでublk volumeを復旧"
+    if ! RECOVER_REPORT=$("$BIN" reconcile --desired "$DESIRED" --apply --json); then
+      jq . <<<"$RECOVER_REPORT" >&2 || echo "$RECOVER_REPORT" >&2
+      exit 1
+    fi
+    jq -e '.blockers == [] and .volume_changes[0].applied == true' \
+      <<<"$RECOVER_REPORT" >/dev/null
+  else
+    echo "vmswitch agentによる自動復旧を待機"
+  fi
+
+  NEXT_PID=0
+  for _ in $(seq 1 "$((RECOVERY_TIMEOUT_SECONDS * 10))"); do
+    candidate_pid=$(systemctl show --property=MainPID --value "$VOLUME_UNIT" 2>/dev/null || true)
+    if [[ "$candidate_pid" =~ ^[1-9][0-9]*$ && "$candidate_pid" -ne "$CURRENT_PID" ]] \
+      && systemctl is-active --quiet "$VOLUME_UNIT" \
+      && "$RUBLK" list --number "$DEVICE_ID" 2>/dev/null | grep -q 'state LIVE'; then
+      NEXT_PID=$candidate_pid
+      break
+    fi
+    if [[ "$RECOVERY_MODE" == agent ]] && ! systemctl is-active --quiet "$AGENT_UNIT"; then
+      echo "$AGENT_UNIT exited while waiting for automatic storage recovery" >&2
+      systemctl --no-pager --full status "$AGENT_UNIT" >&2 || true
+      exit 1
+    fi
+    sleep 0.1
+  done
+  [[ "$NEXT_PID" -gt 0 ]] || {
+    echo "$RECOVERY_MODE recovery has no new rublk MainPID" >&2
+    [[ "$RECOVERY_MODE" == agent ]] \
+      && journalctl -u "$AGENT_UNIT" --no-pager -n 20 >&2 || true
     exit 1
   }
 
   recovered=false
   for _ in $(seq 1 "$RECOVERY_TIMEOUT_SECONDS"); do
     AFTER_HEARTBEAT=$(latest_heartbeat)
-    if [[ "$AFTER_HEARTBEAT" -gt "$QUIESCED_HEARTBEAT" ]]; then
+    if [[ "$AFTER_HEARTBEAT" -gt "$BASELINE_HEARTBEAT" ]]; then
       recovered=true
       break
     fi
@@ -281,7 +356,7 @@ for cycle in $(seq 1 "$RECOVERY_CYCLES"); do
     MAX_RECOVERY_MS=$RECOVERY_MS
   fi
   echo "cycle $cycle: device LIVE, rublk MainPID $CURRENT_PID -> $NEXT_PID"
-  echo "cycle $cycle: guest heartbeat $QUIESCED_HEARTBEAT -> $AFTER_HEARTBEAT, recovery ${RECOVERY_MS}ms"
+  echo "cycle $cycle: guest heartbeat $BASELINE_HEARTBEAT -> $AFTER_HEARTBEAT, recovery ${RECOVERY_MS}ms"
   CURRENT_PID=$NEXT_PID
 done
 
