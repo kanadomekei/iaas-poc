@@ -12,6 +12,34 @@ const OWNERSHIP_SCHEMA_VERSION: u32 = 1;
 const OWNERSHIP_MANAGER: &str = "vmswitch";
 const OWNERSHIP_RESOURCE_TYPE: &str = "volume";
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DesiredVolumeState {
+    #[default]
+    Present,
+    Absent,
+}
+
+impl DesiredVolumeState {
+    fn is_present(&self) -> bool {
+        *self == Self::Present
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DeletionPolicy {
+    #[default]
+    Retain,
+    Delete,
+}
+
+impl DeletionPolicy {
+    fn is_retain(&self) -> bool {
+        *self == Self::Retain
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesiredVolume {
@@ -25,9 +53,17 @@ pub(crate) struct DesiredVolume {
     pub(crate) logical_block_size: Option<u32>,
     #[serde(default)]
     pub(crate) buffered_io: bool,
+    #[serde(default, skip_serializing_if = "DesiredVolumeState::is_present")]
+    pub(crate) state: DesiredVolumeState,
+    #[serde(default, skip_serializing_if = "DeletionPolicy::is_retain")]
+    pub(crate) deletion_policy: DeletionPolicy,
 }
 
 impl DesiredVolume {
+    pub(crate) fn is_present(&self) -> bool {
+        self.state == DesiredVolumeState::Present
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if !valid_id(&self.volume_id) {
             return Err(anyhow!("invalid desired volume_id: {}", self.volume_id));
@@ -198,6 +234,9 @@ struct ObservedVolume {
     state: State,
     backing_file_exists: bool,
     backing_file_regular: bool,
+    ownership_exists: bool,
+    device_users: Vec<u32>,
+    device_user_observation_error: Option<String>,
 }
 
 pub(crate) fn device_path(volume: &DesiredVolume) -> PathBuf {
@@ -222,6 +261,58 @@ fn parse_state(output: &str) -> State {
     }
 }
 
+fn cmdline_references_device(cmdline: &[u8], device: &Path) -> bool {
+    let device = device.as_os_str().to_string_lossy();
+    cmdline
+        .split(|byte| *byte == 0)
+        .filter_map(|argument| std::str::from_utf8(argument).ok())
+        .flat_map(|argument| argument.split(','))
+        .any(|field| {
+            field
+                .strip_prefix("path=")
+                .is_some_and(|path| path == device)
+        })
+}
+
+fn device_users(device: &Path) -> Result<Vec<u32>> {
+    let processes =
+        std::fs::read_dir("/proc").context("list processes while checking volume use")?;
+    let mut users = Vec::new();
+    for process in processes.flatten() {
+        let Some(pid) = process
+            .file_name()
+            .to_str()
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let process_path = process.path();
+        let referenced_by_command = match std::fs::read(process_path.join("cmdline")) {
+            Ok(cmdline) => cmdline_references_device(&cmdline, device),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(error).with_context(|| format!("read command line for process {pid}"))
+            }
+        };
+        let referenced_by_fd = match std::fs::read_dir(process_path.join("fd")) {
+            Ok(entries) => entries
+                .flatten()
+                .any(|entry| std::fs::read_link(entry.path()).ok().as_deref() == Some(device)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("list file descriptors for process {pid}"))
+            }
+        };
+        if referenced_by_command || referenced_by_fd {
+            users.push(pid);
+        }
+    }
+    users.sort_unstable();
+    users.dedup();
+    Ok(users)
+}
+
 fn observe(expected: &DesiredVolume) -> ObservedVolume {
     use std::os::unix::fs::FileTypeExt;
 
@@ -233,6 +324,9 @@ fn observe(expected: &DesiredVolume) -> ObservedVolume {
     let backing_metadata = std::fs::metadata(&expected.backing_file).ok();
     let backing_file_exists = backing_metadata.is_some();
     let backing_file_regular = backing_metadata.is_some_and(|metadata| metadata.is_file());
+    let ownership_exists = ownership_path(expected)
+        .ok()
+        .is_some_and(|path| std::fs::symlink_metadata(path).is_ok());
 
     let mut show = Command::new("systemctl");
     show.args([
@@ -270,6 +364,14 @@ fn observe(expected: &DesiredVolume) -> ObservedVolume {
             .and_then(|output| String::from_utf8(output.stdout).ok())
             .map_or(State::Unknown, |output| parse_state(&output))
     };
+    let (device_users, device_user_observation_error) = if device_exists {
+        match device_users(Path::new(&device)) {
+            Ok(users) => (users, None),
+            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+        }
+    } else {
+        (Vec::new(), None)
+    };
 
     ObservedVolume {
         volume_id: expected.volume_id.clone(),
@@ -280,6 +382,9 @@ fn observe(expected: &DesiredVolume) -> ObservedVolume {
         state,
         backing_file_exists,
         backing_file_regular,
+        ownership_exists,
+        device_users,
+        device_user_observation_error,
     }
 }
 
@@ -605,6 +710,204 @@ fn recover(volume: &DesiredVolume) -> Result<()> {
     Ok(())
 }
 
+fn stop(volume: &DesiredVolume, observed: &ObservedVolume) -> Result<()> {
+    if observed.device_exists {
+        let mut delete = Command::new(&volume.rublk);
+        delete
+            .args(["del", "--number"])
+            .arg(volume.device_id.to_string());
+        checked(delete, &format!("stop ublk volume {}", volume.volume_id))?;
+    }
+    let unit = format!("iaas-ublk-{}.service", volume.volume_id);
+    collect_systemd_unit(&unit)?;
+    for _ in 0..50 {
+        let current = observe(volume);
+        if current.state == State::Missing
+            && !current.device_exists
+            && current.active_state != "active"
+            && current.main_pid == 0
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(anyhow!(
+        "ublk volume {} did not stop cleanly",
+        volume.volume_id
+    ))
+}
+
+fn delete_managed_backing(volume: &DesiredVolume) -> Result<()> {
+    let ownership = ownership_path(volume)?;
+    if !validate_ownership(volume)? {
+        return Err(anyhow!(
+            "volume {} has no vmswitch ownership metadata",
+            volume.volume_id
+        ));
+    }
+    let parent = volume.backing_file.parent().ok_or_else(|| {
+        anyhow!(
+            "backing_file has no parent directory: {}",
+            volume.backing_file.display()
+        )
+    })?;
+    match std::fs::symlink_metadata(&volume.backing_file) {
+        Ok(metadata) if metadata.is_file() => {
+            std::fs::remove_file(&volume.backing_file).with_context(|| {
+                format!("delete backing_file {}", volume.backing_file.display())
+            })?;
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(_) => {
+            return Err(anyhow!(
+                "refusing to delete non-regular backing_file for volume {}: {}",
+                volume.volume_id,
+                volume.backing_file.display()
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("stat backing_file {}", volume.backing_file.display()))
+        }
+    }
+    match std::fs::remove_file(&ownership) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("delete ownership metadata {}", ownership.display()))
+        }
+    }
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn reconcile_absent(
+    expected: &DesiredVolume,
+    actual: &ObservedVolume,
+    apply: bool,
+    report: &mut ReconcileReport,
+) -> bool {
+    let managed = match validate_ownership(expected) {
+        Ok(managed) => managed,
+        Err(error) => {
+            report.blockers.push(format!(
+                "volume {} has invalid ownership metadata: {error:#}",
+                expected.volume_id
+            ));
+            return false;
+        }
+    };
+    let runtime_exists = actual.device_exists
+        || actual.state != State::Missing
+        || actual.active_state == "active"
+        || actual.main_pid > 0;
+
+    if runtime_exists {
+        if !managed {
+            report.blockers.push(format!(
+                "volume {} runtime cannot be stopped without vmswitch ownership metadata",
+                expected.volume_id
+            ));
+            return false;
+        }
+        if actual.state == State::Unknown {
+            report.blockers.push(format!(
+                "volume {} state could not be determined for {}",
+                expected.volume_id, actual.device
+            ));
+            return false;
+        }
+        if actual.device_exists && (actual.active_state != "active" || actual.main_pid == 0) {
+            report.blockers.push(format!(
+                "volume {} is not owned by an active systemd service",
+                expected.volume_id
+            ));
+            return false;
+        }
+        if let Some(error) = &actual.device_user_observation_error {
+            report.blockers.push(format!(
+                "volume {} device users could not be observed; refusing to stop {}: {}",
+                expected.volume_id, actual.device, error
+            ));
+            return false;
+        }
+        let users = actual
+            .device_users
+            .iter()
+            .copied()
+            .filter(|pid| *pid != actual.main_pid)
+            .collect::<Vec<_>>();
+        if !users.is_empty() {
+            report.blockers.push(format!(
+                "volume {} is still used by process IDs {:?}; refusing to stop {}",
+                expected.volume_id, users, actual.device
+            ));
+            return false;
+        }
+        let mut applied = false;
+        if apply {
+            match stop(expected, actual) {
+                Ok(()) => applied = true,
+                Err(error) => report.blockers.push(format!(
+                    "failed to stop volume {}: {error:#}",
+                    expected.volume_id
+                )),
+            }
+        }
+        report.changes.push(ReconcileChange {
+            volume_id: expected.volume_id.clone(),
+            resource: "volume_runtime",
+            device: actual.device.clone(),
+            reason: "desired volume state is absent".to_owned(),
+            applied,
+        });
+        return applied;
+    }
+
+    if expected.deletion_policy == DeletionPolicy::Retain {
+        return false;
+    }
+    if !actual.backing_file_exists && !actual.ownership_exists {
+        return false;
+    }
+    if !managed {
+        report.blockers.push(format!(
+            "volume {} backing_file cannot be deleted without vmswitch ownership metadata: {}",
+            expected.volume_id,
+            expected.backing_file.display()
+        ));
+        return false;
+    }
+    if actual.backing_file_exists && !actual.backing_file_regular {
+        report.blockers.push(format!(
+            "volume {} backing_file is not a regular file: {}",
+            expected.volume_id,
+            expected.backing_file.display()
+        ));
+        return false;
+    }
+    let mut applied = false;
+    if apply {
+        match delete_managed_backing(expected) {
+            Ok(()) => applied = true,
+            Err(error) => report.blockers.push(format!(
+                "failed to delete volume {} backing data: {error:#}",
+                expected.volume_id
+            )),
+        }
+    }
+    report.changes.push(ReconcileChange {
+        volume_id: expected.volume_id.clone(),
+        resource: "volume_backing",
+        device: expected.backing_file.display().to_string(),
+        reason: "desired volume state is absent with deletion_policy delete".to_owned(),
+        applied,
+    });
+    applied
+}
+
 pub(crate) fn reconcile(desired: &[DesiredVolume], apply: bool) -> ReconcileReport {
     let observed = desired.iter().map(observe).collect::<Vec<_>>();
     reconcile_observed(desired, &observed, apply)
@@ -632,6 +935,10 @@ fn reconcile_observed(
             ));
             continue;
         };
+        if !expected.is_present() {
+            awaiting_observation |= reconcile_absent(expected, actual, apply, &mut report);
+            continue;
+        }
         if !actual.backing_file_exists {
             if actual.state != State::Missing
                 || actual.device_exists
@@ -801,6 +1108,8 @@ mod tests {
             source_template: None,
             logical_block_size: None,
             buffered_io: false,
+            state: DesiredVolumeState::Present,
+            deletion_policy: DeletionPolicy::Retain,
         }
     }
 
@@ -815,6 +1124,9 @@ mod tests {
             state,
             backing_file_exists: true,
             backing_file_regular: true,
+            ownership_exists: false,
+            device_users: Vec::new(),
+            device_user_observation_error: None,
         }
     }
 
@@ -822,11 +1134,138 @@ mod tests {
         reconcile_observed(&[desired], &[observed], false)
     }
 
+    fn managed_absent_fixture(
+        name: &str,
+        deletion_policy: DeletionPolicy,
+    ) -> (DesiredVolume, ObservedVolume, PathBuf) {
+        let directory = test_directory(name);
+        std::fs::create_dir(&directory).unwrap();
+        let source = directory.join("template.raw");
+        let backing = directory.join("volume.raw");
+        std::fs::write(&source, b"template data").unwrap();
+        std::fs::write(&backing, b"volume data").unwrap();
+        let mut desired = desired_fixture();
+        desired.backing_file = backing;
+        desired.source_template = Some(source.clone());
+        desired.state = DesiredVolumeState::Absent;
+        desired.deletion_policy = deletion_policy;
+        let metadata = OwnershipMetadata::new(&desired, &source).unwrap();
+        std::fs::write(
+            ownership_path(&desired).unwrap(),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        let mut observed = observed_fixture(State::Missing);
+        observed.ownership_exists = true;
+        (desired, observed, directory)
+    }
+
     #[test]
     fn parses_rublk_states() {
         assert_eq!(parse_state("dev id 0 state LIVE\n"), State::Live);
         assert_eq!(parse_state("dev id 0 state QUIESCED\n"), State::Quiesced);
         assert_eq!(parse_state("dev id 0 state DEAD\n"), State::Unknown);
+    }
+
+    #[test]
+    fn parses_cloud_hypervisor_disk_references() {
+        let device = Path::new("/dev/ublkb7");
+        assert!(cmdline_references_device(
+            b"cloud-hypervisor\0--disk\0path=/dev/ublkb7,readonly=on\0",
+            device
+        ));
+        assert!(!cmdline_references_device(
+            b"cloud-hypervisor\0--disk\0path=/dev/ublkb70\0",
+            device
+        ));
+    }
+
+    #[test]
+    fn absent_retain_converges_without_deleting_external_backing() {
+        let mut desired = desired_fixture();
+        desired.state = DesiredVolumeState::Absent;
+        let report = report(desired, observed_fixture(State::Missing));
+        assert!(report.converged);
+        assert!(report.changes.is_empty());
+        assert!(report.blockers.is_empty());
+    }
+
+    #[test]
+    fn absent_runtime_requires_ownership() {
+        let mut desired = desired_fixture();
+        desired.state = DesiredVolumeState::Absent;
+        let report = report(desired, observed_fixture(State::Live));
+        assert!(report.changes.is_empty());
+        assert!(report.blockers[0].contains("without vmswitch ownership"));
+    }
+
+    #[test]
+    fn absent_managed_runtime_plans_stop() {
+        let (desired, mut observed, directory) =
+            managed_absent_fixture("absent-stop", DeletionPolicy::Retain);
+        observed.state = State::Live;
+        observed.device_exists = true;
+        observed.active_state = "active".to_owned();
+        observed.main_pid = 42;
+        let report = report(desired, observed);
+        assert!(report.blockers.is_empty());
+        assert_eq!(report.changes[0].resource, "volume_runtime");
+        assert!(report.changes[0].reason.contains("absent"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn absent_runtime_blocks_while_device_is_used() {
+        let (desired, mut observed, directory) =
+            managed_absent_fixture("absent-in-use", DeletionPolicy::Retain);
+        observed.state = State::Live;
+        observed.device_exists = true;
+        observed.active_state = "active".to_owned();
+        observed.main_pid = 42;
+        observed.device_users = vec![99];
+        let report = report(desired, observed);
+        assert!(report.changes.is_empty());
+        assert!(report.blockers[0].contains("process IDs [99]"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn absent_runtime_blocks_when_device_users_cannot_be_observed() {
+        let (desired, mut observed, directory) =
+            managed_absent_fixture("absent-observation-error", DeletionPolicy::Retain);
+        observed.state = State::Live;
+        observed.device_exists = true;
+        observed.active_state = "active".to_owned();
+        observed.main_pid = 42;
+        observed.device_user_observation_error = Some("permission denied".to_owned());
+        let report = report(desired, observed);
+        assert!(report.changes.is_empty());
+        assert!(report.blockers[0].contains("could not be observed"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn absent_delete_removes_only_managed_backing_and_metadata() {
+        let (desired, observed, directory) =
+            managed_absent_fixture("absent-delete", DeletionPolicy::Delete);
+        let ownership = ownership_path(&desired).unwrap();
+        let backing = desired.backing_file.clone();
+        let report = reconcile_observed(&[desired], &[observed], true);
+        assert!(report.blockers.is_empty());
+        assert!(report.changes[0].applied);
+        assert!(!backing.exists());
+        assert!(!ownership.exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn absent_delete_refuses_external_backing() {
+        let mut desired = desired_fixture();
+        desired.state = DesiredVolumeState::Absent;
+        desired.deletion_policy = DeletionPolicy::Delete;
+        let report = report(desired, observed_fixture(State::Missing));
+        assert!(report.changes.is_empty());
+        assert!(report.blockers[0].contains("cannot be deleted without"));
     }
 
     #[test]
@@ -916,6 +1355,8 @@ mod tests {
             source_template: Some(source.clone()),
             logical_block_size: Some(512),
             buffered_io: false,
+            state: DesiredVolumeState::Present,
+            deletion_policy: DeletionPolicy::Retain,
         };
 
         provision_backing(&volume).unwrap();

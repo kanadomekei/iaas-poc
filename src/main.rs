@@ -482,6 +482,12 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
             ));
         }
     }
+    let absent_volume_devices = desired
+        .volumes
+        .iter()
+        .filter(|volume| !volume.is_present())
+        .map(volume::device_path)
+        .collect::<std::collections::HashSet<_>>();
 
     let mut vm_ids = std::collections::HashSet::new();
     let mut dataplane_ids = std::collections::HashSet::new();
@@ -550,6 +556,13 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
             }
             for disk in &launch.disks {
                 validate_launch_path(&vm.vm_id, "disk", &disk.path)?;
+                if absent_volume_devices.contains(&disk.path) {
+                    return Err(anyhow!(
+                        "VM {} launch disk references a volume whose desired state is absent: {}",
+                        vm.vm_id,
+                        disk.path.display()
+                    ));
+                }
             }
         }
     }
@@ -644,10 +657,15 @@ fn validate_launch_prerequisites_allowing(
 }
 
 fn validate_all_launch_prerequisites(desired: &DesiredState) -> Result<()> {
-    for volume in &desired.volumes {
+    for volume in desired.volumes.iter().filter(|volume| volume.is_present()) {
         volume::validate_prerequisites(volume)?;
     }
-    let allowed_missing_disks = desired.volumes.iter().map(volume::device_path).collect();
+    let allowed_missing_disks = desired
+        .volumes
+        .iter()
+        .filter(|volume| volume.is_present())
+        .map(volume::device_path)
+        .collect();
     for vm in &desired.vms {
         validate_launch_prerequisites_allowing(vm, &allowed_missing_disks)?;
     }
@@ -1560,6 +1578,8 @@ mod tests {
             source_template: None,
             logical_block_size: None,
             buffered_io: false,
+            state: volume::DesiredVolumeState::Present,
+            deletion_policy: volume::DeletionPolicy::Retain,
         }
     }
 
@@ -1805,6 +1825,27 @@ mod tests {
     }
 
     #[test]
+    fn desired_state_rejects_vm_reference_to_absent_volume() {
+        let mut desired = desired_fixture();
+        let mut volume = desired_volume_fixture();
+        volume.state = volume::DesiredVolumeState::Absent;
+        desired.volumes.push(volume);
+        desired.vms[0].launch = Some(DesiredLaunch {
+            cloud_hypervisor: PathBuf::from("/usr/bin/cloud-hypervisor"),
+            firmware: PathBuf::from("/var/lib/iaas/firmware.fd"),
+            disks: vec![DesiredDisk {
+                path: PathBuf::from("/dev/ublkb0"),
+                readonly: false,
+            }],
+            bridge: "br-iaas".to_owned(),
+            cpus: 1,
+            memory_mib: 512,
+        });
+        let error = validate_desired_state(&desired).unwrap_err();
+        assert!(error.to_string().contains("desired state is absent"));
+    }
+
+    #[test]
     fn desired_prerequisites_allow_future_ublk_launch_disk() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1830,6 +1871,8 @@ mod tests {
                 source_template: Some(source),
                 logical_block_size: Some(512),
                 buffered_io: false,
+                state: volume::DesiredVolumeState::Present,
+                deletion_policy: volume::DeletionPolicy::Retain,
             }],
             vms: vec![DesiredVm {
                 vm_id: "future-vm".to_owned(),

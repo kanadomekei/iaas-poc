@@ -98,7 +98,7 @@ sudo ./target/release/vmswitch agent \
 - `nix develop` による再現可能なビルド環境 (clang 18.1.8 / libbpf 1.7.0 / cargo 1.97 / bpftool 7.7.0)
 - eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 5 マップ / 535 命令スロット)
 - BTF の生成確認 (`.maps` DATASEC に pinning 付き 5 マップ、`struct vm_meta` 24 バイト、`struct remote_meta` 8 バイト)
-- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 37 件
+- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 46 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
 - Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **24項目すべて通過**
@@ -149,14 +149,15 @@ Allow-listは削除を先に適用して途中失敗時もfail-closedに保ち�
 
 ublk volumeも同じ期待状態へ含められる。`missing`ならsystemd transient serviceとして起動し、
 userspace server障害後の`QUIESCED`なら`rublk recover`を`Type=forking`の新しいunitとして実行する。
-`LIVE`でもsystemd所有でないvolumeや解釈不能な状態は自動操作せずblockerにする。volumeの削除は
-データ所有権の判断が必要なためreconcile対象外である。
+`LIVE`でもsystemd所有でないvolumeや解釈不能な状態は自動操作せずblockerにする。
 
 ```json
 {
   "volumes": [
     {
       "volume_id": "vm002-root",
+      "state": "present",
+      "deletion_policy": "retain",
       "device_id": 0,
       "rublk": "/home/kanadome/.cargo/bin/rublk",
       "backing_file": "/var/lib/iaas-poc/volumes/vm002.raw",
@@ -181,6 +182,13 @@ schema version、管理主体、volume ID、backing path、作成元template、�
 既存backingにメタデータがなければ外部管理リソースとして起動できるが、メタデータが存在して
 volume IDやpathがdesiredと一致しない場合は操作をblockする。また、メタデータだけが残っている
 場合はデータ消失の可能性があるため、templateから同じpathへ自動再作成しない。
+
+volumeを停止する場合は、エントリを単純に削除せず`state: "absent"`を明示する。既定の
+`deletion_policy: "retain"`ではublk runtimeだけを停止し、backingと所有権メタデータを保持する。
+`deletion_policy: "delete"`では、runtime停止後の次のreconcile周期に、所有権が一致する通常ファイル
+だけを削除する。所有権がない外部backing、systemd所有を確認できないruntime、デバイスを参照中の
+プロセス、absent volumeをdiskとして指定するVMがある場合は操作をblockする。意図しないデータ削除を
+避けるため、desired一覧からvolumeエントリを消しただけでは停止・削除を行わない。
 
 `logical_block_size`は省略可能で、指定時は`512`、`1024`、`2048`、`4096`のいずれかにする。
 既存のクラウドイメージは一般に512-byte sector前提なので、ublkからOS diskとして公開する場合は
