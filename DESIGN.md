@@ -262,7 +262,8 @@ RBDとの照合はストレージ実装時に追加する。これがあれば�
 
 `vmswitch reconcile --desired desired.json [--apply]`は完全な期待VM一覧と観測結果を比較する。
 稼働VM/API/TAPの欠落や余分なVMはblocking driftとして人間または上位制御プレーンへ返し、
-既存TAPのeBPF登録だけを安全な収束対象として自動修復する。
+既存TAPのeBPF登録だけを安全な収束対象として自動修復する。VM ID、dataplane ID、TAP、IPv4、
+MACの重複は期待状態の検証時に拒否し、複数VM間のmap keyとL2 identityの衝突を防ぐ。
 
 `vmswitch agent --desired /run/iaas/desired.json`はこの観測・修復を一定間隔で繰り返す。
 期待状態は周期ごとに読み直し、個々の周期が失敗してもプロセスを終了しないレベルトリガ型である。
@@ -310,9 +311,9 @@ struct VmMeta {
 
 | Phase | 内容 | 技術 | 目安 |
 |---|---|---|---|
-| **1** | **VM 1台 + ping** | CH + TAP + br0 + vmswitch + 手動スクリプト | **今ここ** |
+| **1** | **VM 1台 + ping** | CH + TAP + br0 + vmswitch + 手動スクリプト | **完了** |
 | **2** | Talos VM が立ち上がって k8s になる | seed.iso で machine config 注入 | +1週 |
-| **3** | Rust ノードエージェント化、複数 VM、reflink → RBD | 3台目を入れて Ceph | +2〜3週 |
+| **3** | Rust ノードエージェント化、複数 VM、reflink → RBD | agent・複数VMは完了、RBDは未着手 | +2〜3週 |
 | **4** | 制御プレーン（CAPI インフラプロバイダ） | Go + controller-runtime | +2〜4週 |
 | **5** | 深掘り：ルーテッドネットワーク、フェンシング、スケジューラ | eBPF、Redfish、sched_ext | 好きなだけ |
 
@@ -336,7 +337,7 @@ systemd/vmswitch-agent.service hardening済みnode agent unit
 scripts/install-node-agent.sh binaryとunitの導入（稼働中binaryもatomicに更新）
 test/netns-test.sh     実機検証ハーネス（要 root、12項目を自動判定）
 test/vxlan-e2e-test.sh 3コンテナで2ホスト + 偽装VTEPを再現（8項目）
-test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + systemd agent（17項目）
+test/cloud-hypervisor-tap-test.sh 2台の実Ubuntu VM + eBPF + systemd agent（20項目）
 ```
 
 ### 実装済みの分離
@@ -355,14 +356,14 @@ test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + systemd agent（17
   アンチスプーフィング、ローカル/リモートのテナント分離、SG
 - **3コンテナで確認済み**: VXLAN往復、overlay受信/decap、MTU 1450、VNI不一致、
   未登録宛先、登録元と異なるVTEPのdrop
-- **実VMで確認済み**: Cloud Hypervisor v53.0 + Ubuntu Noble、UEFI/cloud-init、virtio-net/TAP、
+- **2台の実VMで確認済み**: Cloud Hypervisor v53.0 + Ubuntu Noble、UEFI/cloud-init、virtio-net/TAP、
   transient serviceへのプロセス分離、起動スクリプト終了後の生存、systemd・`/proc`・API ping・
   TAP・eBPF mapからの状態復元、稼働中agentのatomic再導入、systemd再起動、
   壊れた期待状態を跨ぐ生存、復旧後のtenant drift自動修復、atomicな期待状態更新、
-  host↔VM通信、SG許可、
-  guest内で追加した偽装IPv4のdrop（17項目）
+  同一tenantのVM間local redirect、1台停止中も別VMを修復できる障害分離、host↔VM通信、
+  SG許可、guest内で追加した偽装IPv4のdrop（20項目）
 - **未検証**: 物理ホスト2台、暗号学的ホスト認証、物理NICを含むbridge、Talos、
-  複数VM、RBD状態との照合
+  RBD状態との照合
 
 単一ホスト: `sudo -E env "PATH=$PATH" ./test/netns-test.sh`
 
