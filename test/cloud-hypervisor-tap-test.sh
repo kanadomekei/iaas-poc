@@ -472,6 +472,52 @@ before=$(counter drop_spoof_ip)
 after=$(counter drop_spoof_ip)
 assert_increased "偽装IPをdrop" "$before" "$after"
 
+info "T3b: TC from_vm filterの欠落を観測して自動修復"
+systemctl stop "$AGENT_UNIT"
+tc filter del dev "$TAP" ingress
+TC_MISSING_JSON=$("$BIN" observe --json)
+if jq -e \
+  '.[] | select(.vm_id == "vm001")
+   | .taps[0].tc_from_vm_attached == false
+     and any(.issues[]?; contains("has no from_vm program"))' \
+  <<<"$TC_MISSING_JSON" >/dev/null \
+  && ! "$BIN" observe --strict >/dev/null 2>&1; then
+  ok "observeがTAPのfrom_vm欠落を検出した"
+else
+  ng "observeがTAPのfrom_vm欠落を検出できない"
+  echo "$TC_MISSING_JSON"
+fi
+
+systemctl start "$AGENT_UNIT"
+tc_repaired=false
+for _ in $(seq 1 50); do
+  if [ "$("$BIN" observe --json | jq -r '.[] | select(.vm_id == "vm001") | .taps[0].tc_from_vm_attached')" = true ]; then
+    tc_repaired=true
+    break
+  fi
+  sleep 0.1
+done
+before=$(counter rx_from_vm)
+"${SSH[@]}" ping -c2 -W2 -q "$HOST_IP" >/dev/null
+after=$(counter rx_from_vm)
+AGENT_JOURNAL=$(journalctl -u "$AGENT_UNIT" --no-pager -o cat)
+if [ "$tc_repaired" = true ] \
+  && [ "$after" -gt "$before" ] \
+  && jq -Rse \
+    '[splits("\\n") | fromjson?]
+     | any(.[];
+         .report != null
+         and any(.report.changes[]?;
+           .vm_id == "vm001"
+           and .resource == "tc_attachment"
+           and .applied))' \
+    <<<"$AGENT_JOURNAL" >/dev/null; then
+  ok "agentがfrom_vmを再attachし、eBPF処理を復元した"
+else
+  ng "agentがfrom_vmを修復できない"
+  echo "$AGENT_JOURNAL"
+fi
+
 info "T4: 常駐agentが後から発生したeBPF登録driftを自動修復"
 systemctl start "$AGENT_UNIT"
 sleep 0.6
