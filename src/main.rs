@@ -247,6 +247,29 @@ struct DesiredVm {
     ipv4: Ipv4Addr,
     mac: String,
     tap: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    egress_allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch: Option<DesiredLaunch>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DesiredLaunch {
+    cloud_hypervisor: PathBuf,
+    firmware: PathBuf,
+    disks: Vec<DesiredDisk>,
+    bridge: String,
+    cpus: u16,
+    memory_mib: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DesiredDisk {
+    path: PathBuf,
+    #[serde(default)]
+    readonly: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -619,8 +642,257 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
         if !macs.insert(mac) {
             return Err(anyhow!("duplicate desired MAC: {}", vm.mac));
         }
+        for cidr in &vm.egress_allow {
+            parse_sg_key(vm.dataplane_vm_id, cidr)
+                .with_context(|| format!("invalid egress_allow for {}", vm.vm_id))?;
+        }
+        if let Some(launch) = &vm.launch {
+            if !valid_tap_name(&launch.bridge) {
+                return Err(anyhow!(
+                    "invalid launch bridge for {}: {}",
+                    vm.vm_id,
+                    launch.bridge
+                ));
+            }
+            if launch.cpus == 0 {
+                return Err(anyhow!(
+                    "launch cpus must be greater than zero for {}",
+                    vm.vm_id
+                ));
+            }
+            if launch.memory_mib < 128 {
+                return Err(anyhow!(
+                    "launch memory_mib must be at least 128 for {}",
+                    vm.vm_id
+                ));
+            }
+            if !launch.cloud_hypervisor.is_absolute() {
+                return Err(anyhow!(
+                    "cloud_hypervisor must be an absolute path for {}",
+                    vm.vm_id
+                ));
+            }
+            validate_launch_path(&vm.vm_id, "firmware", &launch.firmware)?;
+            if launch.disks.is_empty() {
+                return Err(anyhow!("launch disks must not be empty for {}", vm.vm_id));
+            }
+            for disk in &launch.disks {
+                validate_launch_path(&vm.vm_id, "disk", &disk.path)?;
+            }
+        }
     }
     Ok(())
+}
+
+fn validate_launch_path(vm_id: &str, kind: &str, path: &std::path::Path) -> Result<()> {
+    if !path.is_absolute() || path.to_string_lossy().contains(',') {
+        return Err(anyhow!(
+            "launch {kind} must be an absolute path without commas for {vm_id}: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn validate_launch_prerequisites(vm: &DesiredVm) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(launch) = &vm.launch else {
+        return Ok(());
+    };
+    if !PathBuf::from("/sys/class/net")
+        .join(&launch.bridge)
+        .exists()
+    {
+        return Err(anyhow!(
+            "launch bridge for {} does not exist: {}",
+            vm.vm_id,
+            launch.bridge
+        ));
+    }
+    let vmm = std::fs::metadata(&launch.cloud_hypervisor).with_context(|| {
+        format!(
+            "stat Cloud Hypervisor for {}: {}",
+            vm.vm_id,
+            launch.cloud_hypervisor.display()
+        )
+    })?;
+    if !vmm.is_file() || vmm.permissions().mode() & 0o111 == 0 {
+        return Err(anyhow!(
+            "cloud_hypervisor is not an executable file for {}: {}",
+            vm.vm_id,
+            launch.cloud_hypervisor.display()
+        ));
+    }
+    for (kind, path) in std::iter::once(("firmware", launch.firmware.as_path())).chain(
+        launch
+            .disks
+            .iter()
+            .map(|disk| ("disk", disk.path.as_path())),
+    ) {
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("stat launch {kind} for {}: {}", vm.vm_id, path.display()))?;
+        if !metadata.is_file() {
+            return Err(anyhow!(
+                "launch {kind} is not a regular file for {}: {}",
+                vm.vm_id,
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_all_launch_prerequisites(desired: &DesiredState) -> Result<()> {
+    for vm in &desired.vms {
+        validate_launch_prerequisites(vm)?;
+    }
+    Ok(())
+}
+
+fn run_checked(mut command: Command, description: &str) -> Result<()> {
+    let output = command
+        .output()
+        .with_context(|| format!("failed to run {description}"))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "{description} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn delete_tap(tap: &str) -> Result<()> {
+    let mut command = Command::new("ip");
+    command.args(["link", "del", tap]);
+    run_checked(command, &format!("delete TAP {tap}"))
+}
+
+fn unregister_vm(ifindex: u32, ip: Ipv4Addr) -> Result<()> {
+    let ip_be = u32::from_ne_bytes(ip.octets());
+    let mut vm_by_ifindex: BpfHashMap<_, u32, VmMeta> = open_pinned("vm_by_ifindex")?;
+    let mut ifindex_by_ip: BpfHashMap<_, u32, u32> = open_pinned("ifindex_by_ip")?;
+    if vm_by_ifindex.get(&ifindex, 0).is_ok() {
+        vm_by_ifindex.remove(&ifindex)?;
+    }
+    if ifindex_by_ip.get(&ip_be, 0).ok() == Some(ifindex) {
+        ifindex_by_ip.remove(&ip_be)?;
+    }
+    Ok(())
+}
+
+fn remove_vm_sg(vm_id: u32, cidrs: &[String]) -> Result<()> {
+    let map = Map::LpmTrie(pinned_map_data("sg_allow")?);
+    let mut trie: LpmTrie<MapData, SgKeyBody, u8> = LpmTrie::try_from(map)?;
+    for cidr in cidrs {
+        let key = parse_sg_key(vm_id, cidr)?;
+        let _ = trie.remove(&key);
+    }
+    Ok(())
+}
+
+fn launch_vm(vm: &DesiredVm) -> Result<()> {
+    validate_launch_prerequisites(vm)?;
+    let launch = vm
+        .launch
+        .as_ref()
+        .ok_or_else(|| anyhow!("VM {} has no launch specification", vm.vm_id))?;
+    if PathBuf::from("/sys/class/net").join(&vm.tap).exists() {
+        return Err(anyhow!(
+            "refusing to reuse existing TAP {} for missing VM {}",
+            vm.tap,
+            vm.vm_id
+        ));
+    }
+
+    let mut create = Command::new("ip");
+    create.args(["tuntap", "add", "dev", &vm.tap, "mode", "tap"]);
+    run_checked(create, &format!("create TAP {}", vm.tap))?;
+
+    let mut registered_ifindex = None;
+    let result = (|| -> Result<()> {
+        let mut master = Command::new("ip");
+        master.args(["link", "set", &vm.tap, "master", &launch.bridge]);
+        run_checked(master, &format!("add TAP {} to {}", vm.tap, launch.bridge))?;
+        let mut up = Command::new("ip");
+        up.args(["link", "set", &vm.tap, "up"]);
+        run_checked(up, &format!("set TAP {} up", vm.tap))?;
+
+        // cmd_attachはlegacy TC filterを永続化するためEbpfをforgetする。常駐agent内で
+        // 直接呼ぶとFDをVM起動ごとに保持するので、短命な子プロセスへ分離する。
+        let executable = std::env::current_exe().context("resolve vmswitch executable")?;
+        let mut attach = Command::new(executable);
+        attach.args(["attach", "--dev", &vm.tap]);
+        run_checked(attach, &format!("attach eBPF to {}", vm.tap))?;
+        let ifindex = register_vm(&vm.tap, vm.dataplane_vm_id, vm.tenant_id, vm.ipv4, &vm.mac)?;
+        registered_ifindex = Some(ifindex);
+        for cidr in &vm.egress_allow {
+            allow_vm(vm.dataplane_vm_id, cidr)?;
+        }
+
+        let api_directory = PathBuf::from("/run/iaas");
+        std::fs::create_dir_all(&api_directory).context("create /run/iaas")?;
+        let api_socket = api_directory.join(format!("{}.sock", vm.vm_id));
+        if api_socket.exists() {
+            std::fs::remove_file(&api_socket)
+                .with_context(|| format!("remove stale API socket {}", api_socket.display()))?;
+        }
+
+        let mut start = Command::new("systemd-run");
+        start
+            .arg(format!("--unit=iaas-vm-{}.service", vm.vm_id))
+            .arg("--slice=iaas.slice")
+            .arg("--service-type=exec")
+            .arg("--collect")
+            .arg("--expand-environment=no")
+            .arg("--property=Restart=no")
+            .arg("--property=KillMode=mixed")
+            .arg("--property=TimeoutStopSec=30s")
+            .arg(format!("--description=IaaS VM {}", vm.vm_id))
+            .arg("--")
+            .arg(&launch.cloud_hypervisor)
+            .arg("--api-socket")
+            .arg(&api_socket)
+            .arg("--firmware")
+            .arg(&launch.firmware);
+        for disk in &launch.disks {
+            let mut value = format!("path={}", disk.path.display());
+            if disk.readonly {
+                value.push_str(",readonly=on");
+            }
+            start.arg("--disk").arg(value);
+        }
+        start
+            .arg("--cpus")
+            .arg(format!("boot={}", launch.cpus))
+            .arg("--memory")
+            .arg(format!("size={}M", launch.memory_mib))
+            .arg("--net")
+            .arg(format!("tap={},mac={}", vm.tap, vm.mac))
+            .arg("--serial")
+            .arg("tty")
+            .arg("--console")
+            .arg("off");
+
+        run_checked(start, &format!("start VM {}", vm.vm_id))?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        if let Some(ifindex) = registered_ifindex {
+            if let Err(error) = remove_vm_sg(vm.dataplane_vm_id, &vm.egress_allow) {
+                log::warn!("failed to roll back VM {} SG state: {error:#}", vm.vm_id);
+            }
+            if let Err(error) = unregister_vm(ifindex, vm.ipv4) {
+                log::warn!("failed to roll back VM {} BPF state: {error:#}", vm.vm_id);
+            }
+        }
+        if let Err(error) = delete_tap(&vm.tap) {
+            log::warn!("failed to roll back TAP {}: {error:#}", vm.tap);
+        }
+    }
+    result
 }
 
 fn bpf_registration_matches(desired: &DesiredVm, actual: &ObservedBpfVm) -> Result<bool> {
@@ -633,6 +905,7 @@ fn bpf_registration_matches(desired: &DesiredVm, actual: &ObservedBpfVm) -> Resu
 fn reconcile(desired: &DesiredState, observed: &[ObservedVm], apply: bool) -> ReconcileReport {
     let mut changes = Vec::new();
     let mut blockers = Vec::new();
+    let mut awaiting_observation = false;
     let desired_ids: std::collections::HashSet<_> =
         desired.vms.iter().map(|vm| vm.vm_id.as_str()).collect();
 
@@ -647,10 +920,31 @@ fn reconcile(desired: &DesiredState, observed: &[ObservedVm], apply: bool) -> Re
 
     for expected in &desired.vms {
         let Some(actual) = observed.iter().find(|vm| vm.vm_id == expected.vm_id) else {
-            blockers.push(format!(
-                "expected systemd unit iaas-vm-{}.service is not running",
-                expected.vm_id
-            ));
+            if expected.launch.is_some() {
+                let mut applied = false;
+                if apply {
+                    match launch_vm(expected) {
+                        Ok(()) => {
+                            applied = true;
+                            awaiting_observation = true;
+                        }
+                        Err(error) => blockers
+                            .push(format!("failed to launch VM {}: {error:#}", expected.vm_id)),
+                    }
+                }
+                changes.push(ReconcileChange {
+                    vm_id: expected.vm_id.clone(),
+                    resource: "vm_runtime",
+                    tap: expected.tap.clone(),
+                    reason: "systemd unit is missing; create TAP and start VM".to_owned(),
+                    applied,
+                });
+            } else {
+                blockers.push(format!(
+                    "expected systemd unit iaas-vm-{}.service is not running and has no launch specification",
+                    expected.vm_id
+                ));
+            }
             continue;
         };
         let blocker_count = blockers.len();
@@ -719,7 +1013,8 @@ fn reconcile(desired: &DesiredState, observed: &[ObservedVm], apply: bool) -> Re
         }
     }
 
-    let converged = blockers.is_empty() && changes.iter().all(|change| change.applied);
+    let converged =
+        !awaiting_observation && blockers.is_empty() && changes.iter().all(|change| change.applied);
     ReconcileReport {
         apply,
         converged,
@@ -776,6 +1071,7 @@ fn atomic_write_desired(from: &std::path::Path, out: &std::path::Path) -> Result
     use std::io::Write;
 
     let desired = load_desired_state(from)?;
+    validate_all_launch_prerequisites(&desired)?;
     let parent = out
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -1066,6 +1362,12 @@ fn cmd_add_remote_vm(tenant: u32, ip: Ipv4Addr, vtep: Ipv4Addr) -> Result<()> {
 }
 
 fn cmd_allow(vm_id: u32, cidr: &str) -> Result<()> {
+    allow_vm(vm_id, cidr)?;
+    println!("allow vm_id={vm_id} {cidr}");
+    Ok(())
+}
+
+fn parse_sg_key(vm_id: u32, cidr: &str) -> Result<LpmKey<SgKeyBody>> {
     let (addr, prefix) = cidr
         .split_once('/')
         .ok_or_else(|| anyhow!("cidr must be A.B.C.D/len"))?;
@@ -1075,19 +1377,21 @@ fn cmd_allow(vm_id: u32, cidr: &str) -> Result<()> {
         return Err(anyhow!("prefix must be <= 32"));
     }
 
-    let map = Map::LpmTrie(pinned_map_data("sg_allow")?);
-    let mut trie: LpmTrie<MapData, SgKeyBody, u8> = LpmTrie::try_from(map)?;
-
     // prefixlen は vm_id(32bit) + CIDR プレフィックス長
-    let key = LpmKey::new(
+    Ok(LpmKey::new(
         32 + prefix,
         SgKeyBody {
             vm_id,
             addr: u32::from_ne_bytes(addr.octets()),
         },
-    );
+    ))
+}
+
+fn allow_vm(vm_id: u32, cidr: &str) -> Result<()> {
+    let key = parse_sg_key(vm_id, cidr)?;
+    let map = Map::LpmTrie(pinned_map_data("sg_allow")?);
+    let mut trie: LpmTrie<MapData, SgKeyBody, u8> = LpmTrie::try_from(map)?;
     trie.insert(&key, 1u8, 0)?;
-    println!("allow vm_id={vm_id} {cidr}");
     Ok(())
 }
 
@@ -1240,6 +1544,8 @@ mod tests {
                 ipv4: Ipv4Addr::new(172, 30, 0, 11),
                 mac: "52:54:00:00:00:11".to_owned(),
                 tap: "tap-vm001".to_owned(),
+                egress_allow: Vec::new(),
+                launch: None,
             }],
         }
     }
@@ -1296,6 +1602,30 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_plans_launch_for_missing_vm_with_explicit_spec() {
+        let mut desired = desired_fixture();
+        desired.vms[0].launch = Some(DesiredLaunch {
+            cloud_hypervisor: PathBuf::from("/usr/bin/cloud-hypervisor"),
+            firmware: PathBuf::from("/var/lib/iaas/firmware"),
+            disks: vec![DesiredDisk {
+                path: PathBuf::from("/var/lib/iaas/vm001.raw"),
+                readonly: false,
+            }],
+            bridge: "br-iaas".to_owned(),
+            cpus: 2,
+            memory_mib: 1024,
+        });
+        assert!(validate_desired_state(&desired).is_ok());
+
+        let report = reconcile(&desired, &[], false);
+        assert!(!report.converged);
+        assert!(report.blockers.is_empty());
+        assert_eq!(report.changes.len(), 1);
+        assert_eq!(report.changes[0].resource, "vm_runtime");
+        assert!(!report.changes[0].applied);
+    }
+
+    #[test]
     fn reconcile_keeps_other_vm_drift_repairable_when_one_is_missing() {
         let mut desired = desired_fixture();
         desired.vms.insert(
@@ -1307,6 +1637,8 @@ mod tests {
                 ipv4: Ipv4Addr::new(172, 30, 0, 12),
                 mac: "52:54:00:00:00:12".to_owned(),
                 tap: "tap-vm002".to_owned(),
+                egress_allow: Vec::new(),
+                launch: None,
             },
         );
 
@@ -1329,6 +1661,8 @@ mod tests {
             ipv4: Ipv4Addr::new(172, 30, 0, 12),
             mac: "52:54:00:00:00:12".to_owned(),
             tap: "tap-vm002".to_owned(),
+            egress_allow: Vec::new(),
+            launch: None,
         });
         assert!(validate_desired_state(&desired).is_err());
     }
@@ -1343,11 +1677,20 @@ mod tests {
             ipv4: Ipv4Addr::new(172, 30, 0, 11),
             mac: "52:54:00:00:00:12".to_owned(),
             tap: "tap-vm002".to_owned(),
+            egress_allow: Vec::new(),
+            launch: None,
         });
         assert!(validate_desired_state(&desired).is_err());
 
         desired.vms[1].ipv4 = Ipv4Addr::new(172, 30, 0, 12);
         desired.vms[1].mac = "52:54:00:00:00:11".to_owned();
+        assert!(validate_desired_state(&desired).is_err());
+    }
+
+    #[test]
+    fn desired_state_rejects_invalid_egress_cidr() {
+        let mut desired = desired_fixture();
+        desired.vms[0].egress_allow = vec!["172.30.0.1/33".to_owned()];
         assert!(validate_desired_state(&desired).is_err());
     }
 
@@ -1370,6 +1713,14 @@ mod tests {
 
         std::fs::write(&source, b"not-json").unwrap();
         let before = std::fs::read(&output).unwrap();
+        assert!(atomic_write_desired(&source, &output).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), before);
+
+        std::fs::write(
+            &source,
+            r#"{"vms":[{"vm_id":"vm002","dataplane_vm_id":2,"tenant_id":7,"ipv4":"172.30.0.12","mac":"52:54:00:00:00:12","tap":"tap-vm002","launch":{"cloud_hypervisor":"/missing/cloud-hypervisor","firmware":"/missing/firmware","disks":[{"path":"/missing/disk"}],"bridge":"missing0","cpus":2,"memory_mib":1024}}]}"#,
+        )
+        .unwrap();
         assert!(atomic_write_desired(&source, &output).is_err());
         assert_eq!(std::fs::read(&output).unwrap(), before);
         std::fs::remove_dir_all(directory).unwrap();

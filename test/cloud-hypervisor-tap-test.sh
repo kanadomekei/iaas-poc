@@ -19,7 +19,7 @@ mkdir -p "$CACHE_DIR"
 RUN_DIR=$(mktemp -d "$WORK_DIR/run.XXXXXX")
 API_DIR=$(mktemp -d /run/iaas-poc.XXXXXX)
 API_SOCKET="$API_DIR/vm001.sock"
-API_SOCKET2="$API_DIR/vm002.sock"
+VM_STATE_DIR=""
 
 BRIDGE=br-iaas
 TAP=tap-vm001
@@ -62,6 +62,9 @@ cleanup() {
   fi
   if [[ "$API_DIR" == /run/iaas-poc.* ]]; then
     rm -rf "$API_DIR"
+  fi
+  if [[ "$VM_STATE_DIR" == /var/lib/iaas-poc/test.* ]]; then
+    rm -rf "$VM_STATE_DIR"
   fi
   return "$status"
 }
@@ -126,14 +129,17 @@ mkdir -p /sys/fs/bpf
 mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf
 
 "$INSTALL_AGENT" "$BIN" >/dev/null
+VM_STATE_DIR=$(mktemp -d /var/lib/iaas-poc/test.XXXXXX)
 sed -i 's/^VMSWITCH_INTERVAL_MS=.*/VMSWITCH_INTERVAL_MS=200/' \
   /etc/iaas-poc/vmswitch-agent.env
 
 info "Cloud Hypervisor firmwareとUbuntu Noble imageを準備"
-FIRMWARE=$(download_firmware)
+FIRMWARE_SOURCE=$(download_firmware)
+FIRMWARE="$VM_STATE_DIR/CLOUDHV.fd"
+cp "$FIRMWARE_SOURCE" "$FIRMWARE"
 SOURCE_IMAGE=$(download_ubuntu_image)
-GUEST_DISK="$RUN_DIR/ubuntu-noble.raw"
-GUEST_DISK2="$RUN_DIR/ubuntu-noble-vm002.raw"
+GUEST_DISK="$VM_STATE_DIR/ubuntu-noble.raw"
+GUEST_DISK2="$VM_STATE_DIR/ubuntu-noble-vm002.raw"
 qemu-img convert -p -f qcow2 -O raw "$SOURCE_IMAGE" "$GUEST_DISK"
 qemu-img convert -p -f qcow2 -O raw "$SOURCE_IMAGE" "$GUEST_DISK2"
 
@@ -162,7 +168,7 @@ ethernets:
       - $VM_IP/24
 EOF
 
-SEED_DISK="$RUN_DIR/cloud-init.img"
+SEED_DISK="$VM_STATE_DIR/cloud-init.img"
 mkdosfs -n CIDATA -C "$SEED_DISK" 8192 >/dev/null
 mcopy -oi "$SEED_DISK" "$RUN_DIR/user-data" ::user-data
 mcopy -oi "$SEED_DISK" "$RUN_DIR/meta-data" ::meta-data
@@ -184,7 +190,7 @@ ethernets:
       - $VM_IP2/24
 EOF
 
-SEED_DISK2="$RUN_DIR/cloud-init-vm002.img"
+SEED_DISK2="$VM_STATE_DIR/cloud-init-vm002.img"
 mkdosfs -n CIDATA -C "$SEED_DISK2" 8192 >/dev/null
 mcopy -oi "$SEED_DISK2" "$RUN_DIR/user-data" ::user-data
 mcopy -oi "$SEED_DISK2" "$RUN_DIR/meta-data-vm002" ::meta-data
@@ -197,16 +203,11 @@ ip link set "$BRIDGE" up
 ip tuntap add dev "$TAP" mode tap
 ip link set "$TAP" master "$BRIDGE"
 ip link set "$TAP" up
-ip tuntap add dev "$TAP2" mode tap
-ip link set "$TAP2" master "$BRIDGE"
-ip link set "$TAP2" up
 
 rm -rf /sys/fs/bpf/vmswitch
-"$BIN" attach --dev "$TAP" --dev "$TAP2"
+"$BIN" attach --dev "$TAP"
 "$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant "$TENANT" --ip "$VM_IP" --mac "$VM_MAC"
-"$BIN" add-vm --dev "$TAP2" --vm-id "$VM_ID2" --tenant "$TENANT" --ip "$VM_IP2" --mac "$VM_MAC2"
 "$BIN" allow --vm-id "$VM_ID" --cidr "$HOST_IP/32"
-"$BIN" allow --vm-id "$VM_ID2" --cidr "$HOST_IP/32"
 
 DESIRED_SOURCE="$RUN_DIR/desired-source.json"
 DESIRED_STATE="/var/lib/iaas-poc/desired.json"
@@ -227,7 +228,19 @@ cat >"$DESIRED_SOURCE" <<EOF
       "tenant_id": $TENANT,
       "ipv4": "$VM_IP2",
       "mac": "$VM_MAC2",
-      "tap": "$TAP2"
+      "tap": "$TAP2",
+      "egress_allow": ["$HOST_IP/32"],
+      "launch": {
+        "cloud_hypervisor": "/usr/local/bin/cloud-hypervisor",
+        "firmware": "$FIRMWARE",
+        "disks": [
+          { "path": "$GUEST_DISK2" },
+          { "path": "$SEED_DISK2", "readonly": true }
+        ],
+        "bridge": "$BRIDGE",
+        "cpus": 2,
+        "memory_mib": 1024
+      }
     }
   ]
 }
@@ -259,23 +272,40 @@ CH_LOG="$RUN_DIR/cloud-hypervisor.log"
   --console off \
   >"$CH_LOG"
 
-SERIAL_LOG2="$RUN_DIR/serial-vm002.log"
-CH_LOG2="$RUN_DIR/cloud-hypervisor-vm002.log"
-"$START_VM" vm002 cloud-hypervisor \
-  --api-socket "$API_SOCKET2" \
-  --firmware "$FIRMWARE" \
-  --disk path="$GUEST_DISK2" path="$SEED_DISK2" \
-  --cpus boot=2 \
-  --memory size=1024M \
-  --net tap="$TAP2",mac="$VM_MAC2" \
-  --serial file="$SERIAL_LOG2" \
-  --console off \
-  >"$CH_LOG2"
+systemctl start "$AGENT_UNIT"
+vm2_launched=false
+for _ in $(seq 1 100); do
+  if systemctl is-active --quiet "$CH_UNIT2"; then
+    vm2_launched=true
+    break
+  fi
+  if ! systemctl is-active --quiet "$AGENT_UNIT"; then
+    break
+  fi
+  sleep 0.1
+done
+[ "$vm2_launched" = true ] || {
+  echo "agentがvm002を起動できませんでした"
+  systemctl status "$AGENT_UNIT" --no-pager || true
+  journalctl -u "$AGENT_UNIT" --no-pager -n 100 || true
+  exit 1
+}
 
-if systemctl is-active --quiet "$CH_UNIT" && systemctl is-active --quiet "$CH_UNIT2"; then
-  ok "短命な起動スクリプト終了後も2台のtransient serviceが稼働している"
+LAUNCH_JOURNAL=$(journalctl -u "$AGENT_UNIT" --no-pager -o cat)
+if systemctl is-active --quiet "$CH_UNIT" \
+  && systemctl is-active --quiet "$CH_UNIT2" \
+  && jq -Rse \
+    '[splits("\\n") | fromjson?]
+     | any(.[];
+         .report != null
+         and any(.report.changes[]?;
+           .vm_id == "vm002"
+           and .resource == "vm_runtime"
+           and .applied))' \
+    <<<"$LAUNCH_JOURNAL" >/dev/null; then
+  ok "agentがmissing vm002のTAP・eBPF・systemd serviceを作成した"
 else
-  ng "transient serviceが稼働していない"
+  ng "agentがmissing vm002を起動できていない"
 fi
 
 CH_PID=$(systemctl show --property=MainPID --value "$CH_UNIT")
@@ -300,7 +330,6 @@ for _ in $(seq 1 180); do
     journalctl -u "$CH_UNIT" --no-pager -n 100 || true
     journalctl -u "$CH_UNIT2" --no-pager -n 100 || true
     tail -100 "$SERIAL_LOG" 2>/dev/null || true
-    tail -100 "$SERIAL_LOG2" 2>/dev/null || true
     exit 1
   fi
   if "${SSH[@]}" true >/dev/null 2>&1 && "${SSH2[@]}" true >/dev/null 2>&1; then
@@ -312,7 +341,6 @@ done
 [ "$ready" = true ] || {
   echo "VMのSSH起動を180秒待ちましたがtimeoutしました"
   tail -100 "$SERIAL_LOG" 2>/dev/null || true
-  tail -100 "$SERIAL_LOG2" 2>/dev/null || true
   exit 1
 }
 ok "2台のUbuntu VMが起動しSSH接続できる"
@@ -484,7 +512,8 @@ if [ "$isolated_repair" = true ] \
     '[splits("\\n") | fromjson?]
      | any(.[];
          .report != null
-         and any(.report.blockers[]?; contains("vm002"))
+         and any(.report.blockers[]?;
+           contains("vm002") and contains("refusing to reuse existing TAP"))
          and any(.report.changes[]?;
            .vm_id == "vm001"
            and .applied
