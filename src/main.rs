@@ -23,7 +23,7 @@ use aya::programs::tc::{NlOptions, TcAttachOptions};
 use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::{EbpfLoader, Pod};
 use clap::{Parser, Subcommand};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 const PIN_PATH: &str = "/sys/fs/bpf/vmswitch";
 // NOTE: include_bytes! はアライメント 1 の static を作るため、object クレートの
@@ -143,6 +143,18 @@ enum Cmd {
         #[arg(long)]
         strict: bool,
     },
+    /// JSONの期待状態と現実を比較し、安全なeBPF登録差分を収束させる
+    Reconcile {
+        /// このノード上の完全な期待VM一覧を記述したJSON
+        #[arg(long)]
+        desired: PathBuf,
+        /// 修復を適用する（省略時はdry-run）
+        #[arg(long)]
+        apply: bool,
+        /// JSON形式で結果を出力する
+        #[arg(long)]
+        json: bool,
+    },
     /// (デバッグ) 埋め込まれた BPF オブジェクトを書き出す
     DumpObj {
         #[arg(long, default_value = "/tmp/embedded.bpf.o")]
@@ -172,6 +184,11 @@ fn main() -> Result<()> {
         Cmd::Allow { vm_id, cidr } => cmd_allow(vm_id, &cidr),
         Cmd::Stats => cmd_stats(),
         Cmd::Observe { json, strict } => cmd_observe(json, strict),
+        Cmd::Reconcile {
+            desired,
+            apply,
+            json,
+        } => cmd_reconcile(&desired, apply, json),
         Cmd::DumpObj { out } => {
             std::fs::write(&out, BPF_OBJ)?;
             println!("wrote {} bytes to {out}", BPF_OBJ.len());
@@ -180,12 +197,46 @@ fn main() -> Result<()> {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 struct ObservedBpfVm {
     vm_id: u32,
     tenant_id: u32,
     ipv4: Ipv4Addr,
     mac: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesiredState {
+    vms: Vec<DesiredVm>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesiredVm {
+    vm_id: String,
+    dataplane_vm_id: u32,
+    tenant_id: u32,
+    ipv4: Ipv4Addr,
+    mac: String,
+    tap: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ReconcileChange {
+    vm_id: String,
+    resource: &'static str,
+    tap: String,
+    reason: String,
+    applied: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ReconcileReport {
+    apply: bool,
+    converged: bool,
+    changes: Vec<ReconcileChange>,
+    blockers: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -485,6 +536,190 @@ fn cmd_observe(json: bool, strict: bool) -> Result<()> {
     Ok(())
 }
 
+fn valid_vm_id(vm_id: &str) -> bool {
+    let mut chars = vm_id.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphanumeric())
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+fn valid_tap_name(tap: &str) -> bool {
+    !tap.is_empty()
+        && tap.len() <= 15
+        && tap
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+fn validate_desired_state(desired: &DesiredState) -> Result<()> {
+    let mut vm_ids = std::collections::HashSet::new();
+    let mut dataplane_ids = std::collections::HashSet::new();
+    let mut taps = std::collections::HashSet::new();
+    for vm in &desired.vms {
+        if !valid_vm_id(&vm.vm_id) {
+            return Err(anyhow!("invalid desired vm_id: {}", vm.vm_id));
+        }
+        if !valid_tap_name(&vm.tap) {
+            return Err(anyhow!("invalid desired TAP name: {}", vm.tap));
+        }
+        parse_mac(&vm.mac).with_context(|| format!("invalid MAC for {}", vm.vm_id))?;
+        if !vm_ids.insert(&vm.vm_id) {
+            return Err(anyhow!("duplicate desired vm_id: {}", vm.vm_id));
+        }
+        if !dataplane_ids.insert(vm.dataplane_vm_id) {
+            return Err(anyhow!(
+                "duplicate desired dataplane_vm_id: {}",
+                vm.dataplane_vm_id
+            ));
+        }
+        if !taps.insert(&vm.tap) {
+            return Err(anyhow!("duplicate desired TAP: {}", vm.tap));
+        }
+    }
+    Ok(())
+}
+
+fn bpf_registration_matches(desired: &DesiredVm, actual: &ObservedBpfVm) -> Result<bool> {
+    Ok(actual.vm_id == desired.dataplane_vm_id
+        && actual.tenant_id == desired.tenant_id
+        && actual.ipv4 == desired.ipv4
+        && parse_mac(&actual.mac)? == parse_mac(&desired.mac)?)
+}
+
+fn reconcile(desired: &DesiredState, observed: &[ObservedVm], apply: bool) -> ReconcileReport {
+    let mut changes = Vec::new();
+    let mut blockers = Vec::new();
+    let desired_ids: std::collections::HashSet<_> =
+        desired.vms.iter().map(|vm| vm.vm_id.as_str()).collect();
+
+    for actual in observed {
+        if !desired_ids.contains(actual.vm_id.as_str()) {
+            blockers.push(format!(
+                "unexpected running VM {} requires an explicit delete decision",
+                actual.vm_id
+            ));
+        }
+    }
+
+    for expected in &desired.vms {
+        let Some(actual) = observed.iter().find(|vm| vm.vm_id == expected.vm_id) else {
+            blockers.push(format!(
+                "expected systemd unit iaas-vm-{}.service is not running",
+                expected.vm_id
+            ));
+            continue;
+        };
+        let blocker_count = blockers.len();
+        if actual.active_state != "active" || actual.sub_state != "running" {
+            blockers.push(format!(
+                "VM {} unit state is {}/{}",
+                expected.vm_id, actual.active_state, actual.sub_state
+            ));
+        }
+        if !actual.api_responding {
+            blockers.push(format!(
+                "VM {} Cloud Hypervisor API is unavailable",
+                expected.vm_id
+            ));
+        }
+        let Some(tap) = actual.taps.iter().find(|tap| tap.name == expected.tap) else {
+            blockers.push(format!(
+                "VM {} process does not use expected TAP {}",
+                expected.vm_id, expected.tap
+            ));
+            continue;
+        };
+        if !tap.exists {
+            blockers.push(format!(
+                "VM {} expected TAP {} does not exist",
+                expected.vm_id, expected.tap
+            ));
+            continue;
+        }
+
+        let matches = tap
+            .bpf_vm
+            .as_ref()
+            .is_some_and(|actual| bpf_registration_matches(expected, actual).unwrap_or(false));
+        if !matches {
+            let reason = match &tap.bpf_vm {
+                Some(actual) => format!(
+                    "registered as vm_id={} tenant={} ip={} mac={}",
+                    actual.vm_id, actual.tenant_id, actual.ipv4, actual.mac
+                ),
+                None => "not registered in vm_by_ifindex".to_owned(),
+            };
+            let mut applied = false;
+            if apply && blockers.len() == blocker_count {
+                match register_vm(
+                    &expected.tap,
+                    expected.dataplane_vm_id,
+                    expected.tenant_id,
+                    expected.ipv4,
+                    &expected.mac,
+                ) {
+                    Ok(_) => applied = true,
+                    Err(error) => blockers.push(format!(
+                        "failed to repair VM {} eBPF registration: {error:#}",
+                        expected.vm_id
+                    )),
+                }
+            }
+            changes.push(ReconcileChange {
+                vm_id: expected.vm_id.clone(),
+                resource: "bpf_vm_registration",
+                tap: expected.tap.clone(),
+                reason,
+                applied,
+            });
+        }
+    }
+
+    let converged = blockers.is_empty() && changes.iter().all(|change| change.applied);
+    ReconcileReport {
+        apply,
+        converged,
+        changes,
+        blockers,
+    }
+}
+
+fn cmd_reconcile(desired_path: &std::path::Path, apply: bool, json: bool) -> Result<()> {
+    let bytes = std::fs::read(desired_path)
+        .with_context(|| format!("read desired state {}", desired_path.display()))?;
+    let desired: DesiredState = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse desired state {}", desired_path.display()))?;
+    validate_desired_state(&desired)?;
+    let observed = observe_vms()?;
+    let report = reconcile(&desired, &observed, apply);
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let mode = if apply { "apply" } else { "dry-run" };
+        println!("reconcile mode={mode} converged={}", report.converged);
+        for change in &report.changes {
+            let action = if change.applied { "applied" } else { "planned" };
+            println!(
+                "  {action}: {} {} on {} ({})",
+                change.vm_id, change.resource, change.tap, change.reason
+            );
+        }
+        for blocker in &report.blockers {
+            println!("  blocked: {blocker}");
+        }
+    }
+
+    if report.blockers.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "reconcile is blocked by unsafe or missing resources"
+        ))
+    }
+}
+
 fn ifindex_of(dev: &str) -> Result<u32> {
     let path = format!("/sys/class/net/{dev}/ifindex");
     let s = std::fs::read_to_string(&path).with_context(|| format!("no such device: {dev}"))?;
@@ -607,7 +842,7 @@ fn parse_mac(s: &str) -> Result<[u8; 6]> {
     Ok(out)
 }
 
-fn cmd_add_vm(dev: &str, vm_id: u32, tenant: u32, ip: Ipv4Addr, mac: &str) -> Result<()> {
+fn register_vm(dev: &str, vm_id: u32, tenant: u32, ip: Ipv4Addr, mac: &str) -> Result<u32> {
     let ifindex = ifindex_of(dev)?;
     let ip_be = u32::from_ne_bytes(ip.octets()); // network byte order のまま保持
 
@@ -621,10 +856,23 @@ fn cmd_add_vm(dev: &str, vm_id: u32, tenant: u32, ip: Ipv4Addr, mac: &str) -> Re
     };
 
     let mut vm_by_ifindex: BpfHashMap<_, u32, VmMeta> = open_pinned("vm_by_ifindex")?;
+    let mut ifindex_by_ip: BpfHashMap<_, u32, u32> = open_pinned("ifindex_by_ip")?;
+    let old_meta = vm_by_ifindex.get(&ifindex, 0).ok();
+
+    ifindex_by_ip.insert(ip_be, ifindex, 0)?;
     vm_by_ifindex.insert(ifindex, meta, 0)?;
 
-    let mut ifindex_by_ip: BpfHashMap<_, u32, u32> = open_pinned("ifindex_by_ip")?;
-    ifindex_by_ip.insert(ip_be, ifindex, 0)?;
+    if let Some(old) = old_meta.filter(|old| old.ipv4 != ip_be) {
+        if ifindex_by_ip.get(&old.ipv4, 0).ok() == Some(ifindex) {
+            ifindex_by_ip.remove(&old.ipv4)?;
+        }
+    }
+
+    Ok(ifindex)
+}
+
+fn cmd_add_vm(dev: &str, vm_id: u32, tenant: u32, ip: Ipv4Addr, mac: &str) -> Result<()> {
+    let ifindex = register_vm(dev, vm_id, tenant, ip, mac)?;
 
     println!("registered vm_id={vm_id} tenant={tenant} ip={ip} dev={dev} ifindex={ifindex}");
     Ok(())
@@ -797,5 +1045,83 @@ mod tests {
         assert_eq!(observed.tenant_id, 7);
         assert_eq!(observed.ipv4, Ipv4Addr::new(172, 30, 0, 11));
         assert_eq!(observed.mac, "52:54:00:00:00:11");
+    }
+
+    fn desired_fixture() -> DesiredState {
+        DesiredState {
+            vms: vec![DesiredVm {
+                vm_id: "vm001".to_owned(),
+                dataplane_vm_id: 1,
+                tenant_id: 7,
+                ipv4: Ipv4Addr::new(172, 30, 0, 11),
+                mac: "52:54:00:00:00:11".to_owned(),
+                tap: "tap-vm001".to_owned(),
+            }],
+        }
+    }
+
+    fn observed_fixture(tenant_id: u32) -> Vec<ObservedVm> {
+        vec![ObservedVm {
+            vm_id: "vm001".to_owned(),
+            unit: "iaas-vm-vm001.service".to_owned(),
+            active_state: "active".to_owned(),
+            sub_state: "running".to_owned(),
+            main_pid: 42,
+            api_socket: Some("/run/iaas/vm001.sock".to_owned()),
+            api_responding: true,
+            taps: vec![ObservedTap {
+                name: "tap-vm001".to_owned(),
+                exists: true,
+                ifindex: Some(4),
+                operstate: Some("unknown".to_owned()),
+                bpf_vm: Some(ObservedBpfVm {
+                    vm_id: 1,
+                    tenant_id,
+                    ipv4: Ipv4Addr::new(172, 30, 0, 11),
+                    mac: "52:54:00:00:00:11".to_owned(),
+                }),
+            }],
+            issues: Vec::new(),
+        }]
+    }
+
+    #[test]
+    fn reconcile_reports_converged_state() {
+        let report = reconcile(&desired_fixture(), &observed_fixture(7), false);
+        assert!(report.converged);
+        assert!(report.changes.is_empty());
+        assert!(report.blockers.is_empty());
+    }
+
+    #[test]
+    fn reconcile_plans_repairable_bpf_drift() {
+        let report = reconcile(&desired_fixture(), &observed_fixture(99), false);
+        assert!(!report.converged);
+        assert_eq!(report.changes.len(), 1);
+        assert!(!report.changes[0].applied);
+        assert!(report.blockers.is_empty());
+        assert!(report.changes[0].reason.contains("tenant=99"));
+    }
+
+    #[test]
+    fn reconcile_blocks_when_expected_vm_is_missing() {
+        let report = reconcile(&desired_fixture(), &[], false);
+        assert!(!report.converged);
+        assert!(report.changes.is_empty());
+        assert_eq!(report.blockers.len(), 1);
+    }
+
+    #[test]
+    fn desired_state_rejects_duplicate_identity() {
+        let mut desired = desired_fixture();
+        desired.vms.push(DesiredVm {
+            vm_id: "vm002".to_owned(),
+            dataplane_vm_id: 1,
+            tenant_id: 7,
+            ipv4: Ipv4Addr::new(172, 30, 0, 12),
+            mac: "52:54:00:00:00:12".to_owned(),
+            tap: "tap-vm002".to_owned(),
+        });
+        assert!(validate_desired_state(&desired).is_err());
     }
 }

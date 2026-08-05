@@ -159,6 +159,22 @@ rm -rf /sys/fs/bpf/vmswitch
 "$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant "$TENANT" --ip "$VM_IP" --mac "$VM_MAC"
 "$BIN" allow --vm-id "$VM_ID" --cidr "$HOST_IP/32"
 
+DESIRED_STATE="$RUN_DIR/desired.json"
+cat >"$DESIRED_STATE" <<EOF
+{
+  "vms": [
+    {
+      "vm_id": "vm001",
+      "dataplane_vm_id": $VM_ID,
+      "tenant_id": $TENANT,
+      "ipv4": "$VM_IP",
+      "mac": "$VM_MAC",
+      "tap": "$TAP"
+    }
+  ]
+}
+EOF
+
 info "Cloud Hypervisor VMをtransient serviceとして起動"
 SERIAL_LOG="$RUN_DIR/serial.log"
 CH_LOG="$RUN_DIR/cloud-hypervisor.log"
@@ -241,6 +257,15 @@ else
   ng "strict observeが不整合を検出した"
 fi
 
+RECONCILE_CLEAN=$("$BIN" reconcile --desired "$DESIRED_STATE" --json)
+if jq -e '.converged and (.changes | length == 0) and (.blockers | length == 0)' \
+  <<<"$RECONCILE_CLEAN" >/dev/null; then
+  ok "期待状態と現実が一致するとreconcileは変更しない"
+else
+  ng "一致状態で不要なreconcile差分が出た"
+  echo "$RECONCILE_CLEAN"
+fi
+
 info "T1: ホストからVMへping"
 before=$(counter rx_from_vm)
 if ping -c2 -W2 -q "$VM_IP" >/dev/null; then
@@ -266,6 +291,41 @@ before=$(counter drop_spoof_ip)
 "${SSH[@]}" 'iface=$(ip -o -4 addr show | awk '\''$4 ~ /^172\.30\.0\.11\// {print $2}'\''); sudo ip addr add 172.30.0.66/24 dev "$iface"; ping -I 172.30.0.66 -c2 -W1 172.30.0.1 >/dev/null 2>&1 || true; sudo ip addr del 172.30.0.66/24 dev "$iface"'
 after=$(counter drop_spoof_ip)
 assert_increased "偽装IPをdrop" "$before" "$after"
+
+info "T4: eBPF登録driftを検出して期待状態へ修復"
+"$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant 99 --ip "$VM_IP" --mac "$VM_MAC" >/dev/null
+DRIFT_REPORT=$("$BIN" reconcile --desired "$DESIRED_STATE" --json)
+if jq -e \
+  '(.converged | not)
+   and (.changes | length == 1)
+   and .changes[0].resource == "bpf_vm_registration"
+   and (.changes[0].applied | not)
+   and (.changes[0].reason | contains("tenant=99"))
+   and (.blockers | length == 0)' \
+  <<<"$DRIFT_REPORT" >/dev/null; then
+  ok "dry-run reconcileがtenant driftを検出した"
+else
+  ng "dry-run reconcileがtenant driftを検出できない"
+  echo "$DRIFT_REPORT"
+fi
+
+APPLY_REPORT=$("$BIN" reconcile --desired "$DESIRED_STATE" --apply --json)
+REPAIRED_JSON=$("$BIN" observe --json)
+if jq -e \
+  '.converged
+   and (.changes | length == 1)
+   and .changes[0].applied
+   and (.blockers | length == 0)' \
+  <<<"$APPLY_REPORT" >/dev/null \
+  && jq -e \
+    '.[0].taps[0].bpf_vm.tenant_id == 7 and .[0].issues == []' \
+    <<<"$REPAIRED_JSON" >/dev/null; then
+  ok "apply reconcileがeBPF登録をtenant=7へ修復した"
+else
+  ng "apply reconcileがeBPF登録を修復できない"
+  echo "$APPLY_REPORT"
+  echo "$REPAIRED_JSON"
+fi
 
 info "最終統計"
 "$BIN" stats
