@@ -36,6 +36,14 @@
             rustfmt
             clippy
 
+            # --- 実VM検証 ---
+            cloud-hypervisor
+            qemu-utils                  # cloud imageのqcow2 -> raw変換
+            dosfstools                  # cloud-init FAT image
+            mtools
+            openssh
+            sshpass
+
             # --- 実機検証 ---
             iproute2                    # ip / tc
             iputils                     # ping (netns テスト)
@@ -44,6 +52,7 @@
             tcpdump
             socat
             jq
+            curl
           ];
 
           shellHook = ''
