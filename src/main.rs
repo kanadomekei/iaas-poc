@@ -272,6 +272,8 @@ struct DesiredVolume {
     device_id: u32,
     rublk: PathBuf,
     backing_file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    logical_block_size: Option<u32>,
     #[serde(default)]
     buffered_io: bool,
 }
@@ -840,6 +842,15 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
                 volume.volume_id
             ));
         }
+        if volume
+            .logical_block_size
+            .is_some_and(|size| !matches!(size, 512 | 1024 | 2048 | 4096))
+        {
+            return Err(anyhow!(
+                "logical_block_size must be 512, 1024, 2048, or 4096 for volume {}",
+                volume.volume_id
+            ));
+        }
     }
 
     let mut vm_ids = std::collections::HashSet::new();
@@ -1260,6 +1271,7 @@ fn start_volume(volume: &DesiredVolume) -> Result<()> {
             device_id: volume.device_id,
             rublk: volume.rublk.clone(),
             backing_file: volume.backing_file.clone(),
+            logical_block_size: volume.logical_block_size,
             buffered_io: volume.buffered_io,
         }],
         vms: Vec::new(),
@@ -1288,6 +1300,9 @@ fn start_volume(volume: &DesiredVolume) -> Result<()> {
         .arg("--file")
         .arg(&volume.backing_file)
         .args(["--user-recovery", "--foreground"]);
+    if let Some(size) = volume.logical_block_size {
+        start.arg("--logical-block-size").arg(size.to_string());
+    }
     if volume.buffered_io {
         start.arg("--buffered-io");
     }
@@ -2229,6 +2244,7 @@ mod tests {
             device_id: 0,
             rublk: PathBuf::from("/usr/local/bin/rublk"),
             backing_file: PathBuf::from("/var/lib/iaas/volumes/root.raw"),
+            logical_block_size: None,
             buffered_io: false,
         }
     }
@@ -2511,6 +2527,18 @@ mod tests {
 
         desired.volumes[1].device_id = 1;
         assert!(validate_desired_state(&desired).is_ok());
+    }
+
+    #[test]
+    fn desired_state_validates_volume_logical_block_size() {
+        let mut desired = desired_fixture();
+        desired.volumes = vec![desired_volume_fixture()];
+
+        desired.volumes[0].logical_block_size = Some(512);
+        assert!(validate_desired_state(&desired).is_ok());
+
+        desired.volumes[0].logical_block_size = Some(256);
+        assert!(validate_desired_state(&desired).is_err());
     }
 
     #[test]
