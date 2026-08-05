@@ -1,0 +1,35 @@
+[Unit]
+Description=IaaS vmswitch node agent
+Documentation=https://github.com/kanadomekei/iaas-poc
+After=local-fs.target
+
+[Service]
+Type=simple
+Environment=VMSWITCH_DESIRED_STATE=/var/lib/iaas-poc/desired.json
+Environment=VMSWITCH_INTERVAL_MS=5000
+EnvironmentFile=-/etc/iaas-poc/vmswitch-agent.env
+ExecStart=/usr/local/libexec/iaas-poc/vmswitch agent --desired ${VMSWITCH_DESIRED_STATE} --interval-ms ${VMSWITCH_INTERVAL_MS} --json
+Restart=always
+RestartSec=2s
+StateDirectory=iaas-poc
+UMask=0077
+
+# observeには他プロセスの/procとホストのnetwork namespaceが必要なため、
+# ProtectProc/PrivateNetworkは有効にしない。
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ReadWritePaths=/sys/fs/bpf
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
