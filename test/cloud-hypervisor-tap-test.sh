@@ -9,6 +9,9 @@
 set -euo pipefail
 
 BIN=${BIN:-./target/release/vmswitch}
+ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+START_VM="$ROOT_DIR/scripts/start-cloud-hypervisor.sh"
+STOP_VM="$ROOT_DIR/scripts/stop-cloud-hypervisor.sh"
 WORK_DIR=${WORK_DIR:-/var/tmp/iaas-poc-cloud-hypervisor}
 CACHE_DIR="$WORK_DIR/cache"
 mkdir -p "$CACHE_DIR"
@@ -28,6 +31,7 @@ FIRMWARE_URL=https://github.com/cloud-hypervisor/edk2/releases/download/ch-1e1b9
 FIRMWARE_SHA256=9fb511fc0dd423d90a79615a90a8ace9b9e078b4a115ea2c459e0ac2f4e60218
 
 CH_PID=""
+CH_UNIT="iaas-vm-vm001.service"
 pass=0
 fail=0
 ok() { echo -e "  \033[32mPASS\033[0m $*"; pass=$((pass + 1)); }
@@ -36,10 +40,7 @@ info() { echo -e "\033[36m==\033[0m $*"; }
 
 cleanup() {
   status=$?
-  if [ -n "$CH_PID" ] && kill -0 "$CH_PID" 2>/dev/null; then
-    kill "$CH_PID" 2>/dev/null || true
-    wait "$CH_PID" 2>/dev/null || true
-  fi
+  "$STOP_VM" vm001 2>/dev/null || true
   ip link del "$TAP" 2>/dev/null || true
   ip link del "$BRIDGE" 2>/dev/null || true
   rm -rf /sys/fs/bpf/vmswitch 2>/dev/null || true
@@ -101,7 +102,7 @@ download_ubuntu_image() {
 [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "/dev/kvmを読み書きできません"; exit 1; }
 [ -x "$BIN" ] || { echo "$BINがありません"; exit 1; }
 
-for cmd in cloud-hypervisor curl ip mkdosfs mcopy mountpoint ping qemu-img sshpass; do
+for cmd in cloud-hypervisor curl ip mkdosfs mcopy mountpoint ping qemu-img sshpass systemctl systemd-run; do
   require_command "$cmd"
 done
 
@@ -158,10 +159,10 @@ rm -rf /sys/fs/bpf/vmswitch
 "$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant "$TENANT" --ip "$VM_IP" --mac "$VM_MAC"
 "$BIN" allow --vm-id "$VM_ID" --cidr "$HOST_IP/32"
 
-info "Cloud Hypervisor VMを起動"
+info "Cloud Hypervisor VMをtransient serviceとして起動"
 SERIAL_LOG="$RUN_DIR/serial.log"
 CH_LOG="$RUN_DIR/cloud-hypervisor.log"
-cloud-hypervisor \
+"$START_VM" vm001 cloud-hypervisor \
   --api-socket "$RUN_DIR/api.sock" \
   --firmware "$FIRMWARE" \
   --disk path="$GUEST_DISK" path="$SEED_DISK" \
@@ -170,15 +171,29 @@ cloud-hypervisor \
   --net tap="$TAP",mac="$VM_MAC" \
   --serial file="$SERIAL_LOG" \
   --console off \
-  >"$CH_LOG" 2>&1 &
-CH_PID=$!
+  >"$CH_LOG"
+
+if systemctl is-active --quiet "$CH_UNIT"; then
+  ok "短命な起動スクリプト終了後もtransient serviceが稼働している"
+else
+  ng "transient serviceが稼働していない"
+fi
+
+CH_PID=$(systemctl show --property=MainPID --value "$CH_UNIT")
+CH_PPID=$(ps -o ppid= -p "$CH_PID" | tr -d ' ')
+if [ "$CH_PID" -gt 1 ] && [ "$CH_PPID" -eq 1 ]; then
+  ok "Cloud Hypervisorの親はsystemdである (pid=$CH_PID)"
+else
+  ng "Cloud Hypervisorがsystemdから独立起動されていない (pid=$CH_PID ppid=$CH_PPID)"
+fi
 
 SSH=(sshpass -p cloud123 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=2 ubuntu@"$VM_IP")
 ready=false
 for _ in $(seq 1 180); do
-  if ! kill -0 "$CH_PID" 2>/dev/null; then
+  if ! systemctl is-active --quiet "$CH_UNIT"; then
     echo "Cloud Hypervisorが終了しました"
-    cat "$CH_LOG"
+    systemctl status "$CH_UNIT" --no-pager || true
+    journalctl -u "$CH_UNIT" --no-pager -n 100 || true
     tail -100 "$SERIAL_LOG" 2>/dev/null || true
     exit 1
   fi
