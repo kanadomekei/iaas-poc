@@ -98,7 +98,7 @@ sudo ./target/release/vmswitch agent \
 - `nix develop` による再現可能なビルド環境 (clang 18.1.8 / libbpf 1.7.0 / cargo 1.97 / bpftool 7.7.0)
 - eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 5 マップ / 535 命令スロット)
 - BTF の生成確認 (`.maps` DATASEC に pinning 付き 5 マップ、`struct vm_meta` 24 バイト、`struct remote_meta` 8 バイト)
-- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 46 件
+- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 50 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
 - Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **24項目すべて通過**
@@ -203,6 +203,7 @@ VMの`launch.disks[].path`には通常ファイルだけでなく`/dev/ublkb0`�
 ```json
 {
   "vm_id": "vm002",
+  "state": "present",
   "dataplane_vm_id": 2,
   "tenant_id": 7,
   "ipv4": "172.30.0.12",
@@ -223,11 +224,20 @@ VMの`launch.disks[].path`には通常ファイルだけでなく`/dev/ublkb0`�
 }
 ```
 
+VMもvolumeと同様に、停止・ネットワーク資源の削除にはエントリを消すのではなく
+`state: "absent"`を明示する。Agentが起動したVMには`/run/iaas/<vm_id>.vmswitch-owner.json`を作成し、
+systemd unit、TAP ifindex、dataplane identity、API socketを記録する。absentへのreconcileは、unitの
+description・slice・プロセス引数と所有権メタデータが一致する場合だけCloud Hypervisorを停止し、
+SG、BPF map登録、TAP、API socket、所有権メタデータの順に片付ける。途中でAgentが停止しても
+所有権メタデータをcheckpointとして次周期にcleanupを再開できる。所有権を確認できない既存VMや、
+identityが一致しないTAPは自動停止・削除しない。VMのdiskファイルやvolume dataはこの処理では
+削除しない。
+
 `write-desired`は起動前提となる実行ファイル・firmware・disk・bridgeの存在も確認する。agentは
 missing unitに対しTAP作成、bridge接続、eBPF attach/VM・SG登録、transient service起動を行う。
 途中失敗時は追加したBPF/SG状態とTAPをロールバックする。既存TAPは所有権を判断できないため
-自動再利用せずblocking driftにする。現在この自動起動はbridge modeのみを対象とし、disk作成、
-VM削除、VXLAN設定の自動化は含まない。
+自動再利用せずblocking driftにする。現在この自動起動はbridge modeのみを対象とし、diskの
+作成・削除、VXLAN設定の自動化は含まない。
 
 `write-desired`は入力をデシリアライズして検証してから、一時ファイルの`fsync`、`rename`、
 親ディレクトリの`fsync`という順で更新する。`agent`は各周期でファイルを開き直すため、

@@ -625,6 +625,59 @@ else
   echo "$AGENT_JOURNAL"
 fi
 
+info "T6: VMのabsent lifecycleが停止途中のcleanupと稼働VM停止を収束させる"
+systemctl stop "$AGENT_UNIT"
+VM2_OWNER="/run/iaas/vm002.vmswitch-owner.json"
+VM2_ABSENT="$RUN_DIR/desired-vm002-absent.json"
+jq '(.vms[] | select(.vm_id == "vm002") | .state) = "absent"' \
+  "$DESIRED_SOURCE" >"$VM2_ABSENT"
+
+STALE_CLEANUP_REPORT=$("$BIN" reconcile --desired "$VM2_ABSENT" --apply --json)
+if jq -e \
+  'any(.changes[]?;
+     .vm_id == "vm002" and .resource == "vm_network" and .applied)' \
+  <<<"$STALE_CLEANUP_REPORT" >/dev/null \
+  && [ ! -e "/sys/class/net/$TAP2" ] \
+  && [ ! -e "$VM2_OWNER" ]; then
+  ok "停止済みvm002の所有checkpointからTAP・BPF・SG cleanupを再開した"
+else
+  ng "停止済みvm002のcleanupを完了できない"
+  echo "$STALE_CLEANUP_REPORT"
+fi
+
+VM2_RELAUNCH_REPORT=$("$BIN" reconcile --desired "$DESIRED_SOURCE" --apply --json)
+if jq -e \
+  'any(.changes[]?;
+     .vm_id == "vm002" and .resource == "vm_runtime" and .applied)' \
+  <<<"$VM2_RELAUNCH_REPORT" >/dev/null \
+  && systemctl is-active --quiet "$CH_UNIT2" \
+  && [ -f "$VM2_OWNER" ]; then
+  ok "cleanup後にvm002を再作成し所有checkpointを復元した"
+else
+  ng "cleanup後にvm002を再作成できない"
+  echo "$VM2_RELAUNCH_REPORT"
+fi
+
+VM2_STOP_REPORT=$("$BIN" reconcile --desired "$VM2_ABSENT" --apply --json)
+VM2_ABSENT_CLEAN=$("$BIN" reconcile --desired "$VM2_ABSENT" --json)
+if jq -e \
+  'any(.changes[]?;
+     .vm_id == "vm002" and .resource == "vm_runtime" and .applied)' \
+  <<<"$VM2_STOP_REPORT" >/dev/null \
+  && jq -e '.converged and (.changes | length == 0) and (.blockers | length == 0)' \
+  <<<"$VM2_ABSENT_CLEAN" >/dev/null \
+  && ! systemctl is-active --quiet "$CH_UNIT2" \
+  && [ ! -e "/sys/class/net/$TAP2" ] \
+  && [ ! -e "$VM2_OWNER" ] \
+  && [ -f "$GUEST_DISK2" ] \
+  && [ -f "$SEED_DISK2" ]; then
+  ok "稼働vm002を停止しnetwork資源だけ削除してdiskを保持した"
+else
+  ng "稼働vm002のabsent lifecycleが収束しない"
+  echo "$VM2_STOP_REPORT"
+  echo "$VM2_ABSENT_CLEAN"
+fi
+
 info "最終統計"
 "$BIN" stats
 echo

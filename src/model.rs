@@ -34,6 +34,28 @@ pub(crate) struct DesiredVm {
     pub(crate) egress_allow: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) launch: Option<DesiredLaunch>,
+    #[serde(default, skip_serializing_if = "DesiredVmState::is_present")]
+    pub(crate) state: DesiredVmState,
+}
+
+impl DesiredVm {
+    pub(crate) fn is_present(&self) -> bool {
+        self.state == DesiredVmState::Present
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DesiredVmState {
+    #[default]
+    Present,
+    Absent,
+}
+
+impl DesiredVmState {
+    fn is_present(&self) -> bool {
+        *self == Self::Present
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -101,6 +123,8 @@ pub(crate) struct ObservedVm {
     pub(crate) active_state: String,
     pub(crate) sub_state: String,
     pub(crate) main_pid: u32,
+    pub(crate) description: String,
+    pub(crate) slice: String,
     pub(crate) api_socket: Option<String>,
     pub(crate) api_responding: bool,
     pub(crate) taps: Vec<ObservedTap>,
