@@ -52,6 +52,10 @@ sudo ./target/release/vmswitch allow --vm-id 1 --cidr 8.8.8.8/32
 
 # 統計
 sudo ./target/release/vmswitch stats
+
+# systemd・実プロセス・Cloud Hypervisor API・TAP・eBPF mapからVM状態を復元
+sudo ./target/release/vmswitch observe
+sudo ./target/release/vmswitch observe --json --strict
 ```
 
 ## 実装している分離
@@ -70,18 +74,18 @@ sudo ./target/release/vmswitch stats
 - `nix develop` による再現可能なビルド環境 (clang 18.1.8 / libbpf 1.7.0 / cargo 1.97 / bpftool 7.7.0)
 - eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 5 マップ / 535 命令スロット)
 - BTF の生成確認 (`.maps` DATASEC に pinning 付き 5 マップ、`struct vm_meta` 24 バイト、`struct remote_meta` 8 バイト)
-- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 3 件
+- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 7 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
-- Cloud Hypervisor v53.0 + Ubuntu Noble の実VM/TAPテスト **8項目すべて通過**
+- Cloud Hypervisor v53.0 + Ubuntu Noble の実VM/TAPテスト **10項目すべて通過**
 - IPv4/ARPアンチスプーフィング、ローカル/リモートのテナント分離、SG、VXLAN往復、MTU 1450、誤VNI、未登録宛先、偽装VTEPをカウンタで確認
-- systemd transient serviceとして実VMを起動し、起動スクリプト終了後の生存、PPID=1、SSH、host↔VM通信、SG許可、guest内からのIP偽装dropを確認
+- systemd transient serviceとして実VMを起動し、起動スクリプト終了後の生存、PPID=1、別プロセスからの状態復元、API ping、TAP/eBPF登録の照合、SSH、host↔VM通信、SG許可、guest内からのIP偽装dropを確認
 
 ### 未検証
 
 - 物理ホスト2台でのVXLAN end-to-end通信
 - 暗号学的なホスト認証（現在のVTEP照合はunderlay IPを信頼する）
-- 物理NICを含む実ホストbridge、Talosイメージ、VM複数台、ノードエージェントの状態復元
+- 物理NICを含む実ホストbridge、Talosイメージ、VM複数台、RBD状態との照合
 
 実機で:
 

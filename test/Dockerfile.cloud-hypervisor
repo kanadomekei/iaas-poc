@@ -10,6 +10,7 @@ RUN apt-get update \
         dosfstools \
         iproute2 \
         iputils-ping \
+        jq \
         mtools \
         openssh-client \
         qemu-utils \
