@@ -26,6 +26,7 @@
             llvmPackages_18.bintools    # llvm-strip / llvm-objdump
             bpftools                    # BTF ダンプ, prog/map 検査
             libbpf                      # bpf_helpers.h 等のヘッダ
+            llvmPackages_18.libclang    # bindgen (libublk-rs-sys 等)
             elfutils
             zlib
             pkg-config
@@ -58,6 +59,8 @@
           shellHook = ''
             export BPF_INCLUDE="${pkgs.libbpf}/include"
             export BPF_CLANG="${bpfClang}/bin/clang"
+            export LIBCLANG_PATH="${pkgs.llvmPackages_18.libclang.lib}/lib"
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             echo "== iaas-poc dev shell =="
             echo "  bpf clang : $($BPF_CLANG --version | head -1) (unwrapped)"
             echo "  cargo     : $(cargo --version)"
