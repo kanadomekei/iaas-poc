@@ -22,6 +22,7 @@ iaas-poc/
 ├── test/ublk-cloud-hypervisor-test.sh           # desired ublk volume + VMM disk統合テスト
 ├── test/ublk-ubuntu-boot-test.sh                # desired ublk root disk + Ubuntu boot統合テスト
 ├── test/ublk-ubuntu-recovery-test.sh            # 稼働中Ubuntuのublk障害復旧テスト
+├── test/ublk-ubuntu-agent-recovery-test.sh      # node agentによるublk自動復旧テスト
 ├── test/Dockerfile.vxlan-e2e
 └── test/Dockerfile.cloud-hypervisor
 ```
@@ -99,6 +100,7 @@ sudo ./target/release/vmswitch agent \
 - desired volumeのmissing起動・QUIESCED復旧と、ublk diskを接続したCloud HypervisorのRunning・データ保持を確認
 - logical sector 512のdesired ublk volumeをroot diskとしてUbuntu Nobleを起動し、cloud-init完了を確認
 - 稼働中Ubuntuのrublk serverを3回連続でSIGKILLし、各回QUIESCEDからreconcileで復旧後にguestのfsync付きroot disk I/O再開を確認（SIGKILLからheartbeat再開まで最大2498ms）
+- 250ms周期のnode agent稼働中にUbuntuのrublk serverを3回連続でSIGKILLし、手動操作なしでdeviceのLIVE復帰とguestのfsync付きI/O再開を確認（最大1505ms）
 - IPv4/ARPアンチスプーフィング、ローカル/リモートのテナント分離、SG、VXLAN往復、MTU 1450、誤VNI、未登録宛先、偽装VTEPをカウンタで確認
 - systemd transient serviceとして2台の実VMを起動し、agentによるmissing VMのTAP・eBPF・SG・systemd起動、稼働VMのSG追加・削除、TC `from_vm`欠落の観測・再attach、状態復元、同一tenant間のlocal redirect、systemd再起動、1台停止中も別VMのtenant driftを修復できる障害分離、SSH、host↔VM通信、guest内からのIP偽装dropを確認
 
