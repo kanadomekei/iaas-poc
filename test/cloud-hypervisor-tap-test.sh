@@ -102,7 +102,7 @@ download_ubuntu_image() {
 [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "/dev/kvmを読み書きできません"; exit 1; }
 [ -x "$BIN" ] || { echo "$BINがありません"; exit 1; }
 
-for cmd in cloud-hypervisor curl ip mkdosfs mcopy mountpoint ping qemu-img sshpass systemctl systemd-run; do
+for cmd in cloud-hypervisor curl ip jq mkdosfs mcopy mountpoint ping qemu-img sshpass systemctl systemd-run; do
   require_command "$cmd"
 done
 
@@ -209,6 +209,37 @@ done
   exit 1
 }
 ok "Ubuntu VMが起動しSSH接続できる"
+
+info "T0: 新しい制御プロセスが実リソースからVM状態を復元"
+OBSERVED_JSON=$("$BIN" observe --json)
+if jq -e \
+  'length == 1
+   and .[0].vm_id == "vm001"
+   and .[0].active_state == "active"
+   and .[0].sub_state == "running"
+   and .[0].main_pid > 1
+   and .[0].api_responding
+   and (.[0].taps | length == 1)
+   and .[0].taps[0].name == "tap-vm001"
+   and .[0].taps[0].exists
+   and .[0].taps[0].ifindex > 0
+   and .[0].taps[0].bpf_vm.vm_id == 1
+   and .[0].taps[0].bpf_vm.tenant_id == 7
+   and .[0].taps[0].bpf_vm.ipv4 == "172.30.0.11"
+   and .[0].taps[0].bpf_vm.mac == "52:54:00:00:00:11"
+   and .[0].issues == []' \
+  <<<"$OBSERVED_JSON" >/dev/null; then
+  ok "systemd・/proc・API socket・TAP・eBPF mapからvm001を復元した"
+else
+  ng "vm001の復元結果が実リソースと一致しない"
+  echo "$OBSERVED_JSON"
+fi
+
+if "$BIN" observe --strict >/dev/null; then
+  ok "strict observeで不整合がない"
+else
+  ng "strict observeが不整合を検出した"
+fi
 
 info "T1: ホストからVMへping"
 before=$(counter rx_from_vm)

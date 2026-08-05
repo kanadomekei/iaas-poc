@@ -249,14 +249,16 @@ k8s の Node lifecycle controller と CAPI の MachineHealthCheck が後始末�
 
 ```rust
 fn observe() -> Vec<RunningVm> {
-    // /run/iaas/*.sock を列挙して、生きている API ソケットに問い合わせる
-    // systemd の iaas.slice 配下の scope を列挙する
-    // ip link で tap-* を列挙する
+    // iaas-vm-*.serviceを列挙する
+    // MainPIDの/proc/<pid>/cmdlineからAPI socketとTAPを復元する
+    // /api/v1/vmm.ping、/sys/class/net、pinned eBPF mapを実際に確認する
     // rbd showmapped を見る
 }
 ```
 
-これがあればエージェントはいつ殺されても復帰できる。**後から足すのは非常に面倒。**
+`vmswitch observe [--json] [--strict]`としてsystemd・プロセス・API socket・TAP・eBPF mapまで実装済み。
+RBDとの照合はストレージ実装時に追加する。これがあればエージェントはいつ殺されても
+現実から復帰できる。**後から足すのは非常に面倒。**
 
 ### ③ ID 体系
 
@@ -264,7 +266,7 @@ fn observe() -> Vec<RunningVm> {
 
 ```
 tap-<vmid>
-iaas-vm-<vmid>.scope
+iaas-vm-<vmid>.service
 /run/iaas/<vmid>.sock
 <pool>/vm-<vmid>          （RBD）
 ```
@@ -316,7 +318,7 @@ src/main.rs            ローダ + 制御プレーン（Rust, aya 0.13）
 build.rs               clang -target bpf → llvm-strip -g を cargo から自動実行
 test/netns-test.sh     実機検証ハーネス（要 root、12項目を自動判定）
 test/vxlan-e2e-test.sh 3コンテナで2ホスト + 偽装VTEPを再現（8項目）
-test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + systemd分離（8項目）
+test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + systemd分離/状態復元（10項目）
 ```
 
 ### 実装済みの分離
@@ -336,10 +338,10 @@ test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + systemd分離（8�
 - **3コンテナで確認済み**: VXLAN往復、overlay受信/decap、MTU 1450、VNI不一致、
   未登録宛先、登録元と異なるVTEPのdrop
 - **実VMで確認済み**: Cloud Hypervisor v53.0 + Ubuntu Noble、UEFI/cloud-init、virtio-net/TAP、
-  transient serviceへのプロセス分離、起動スクリプト終了後の生存、host↔VM通信、SG許可、
-  guest内で追加した偽装IPv4のdrop（8項目）
+  transient serviceへのプロセス分離、起動スクリプト終了後の生存、systemd・`/proc`・API ping・
+  TAP・eBPF mapからの状態復元、host↔VM通信、SG許可、guest内で追加した偽装IPv4のdrop（10項目）
 - **未検証**: 物理ホスト2台、暗号学的ホスト認証、物理NICを含むbridge、Talos、
-  複数VM、ノードエージェントの状態復元
+  複数VM、RBD状態との照合
 
 単一ホスト: `sudo -E env "PATH=$PATH" ./test/netns-test.sh`
 

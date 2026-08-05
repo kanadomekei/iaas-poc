@@ -13,6 +13,8 @@
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use aya::maps::lpm_trie::Key as LpmKey;
@@ -21,6 +23,7 @@ use aya::programs::tc::{NlOptions, TcAttachOptions};
 use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::{EbpfLoader, Pod};
 use clap::{Parser, Subcommand};
+use serde::Serialize;
 
 const PIN_PATH: &str = "/sys/fs/bpf/vmswitch";
 // NOTE: include_bytes! はアライメント 1 の static を作るため、object クレートの
@@ -131,6 +134,15 @@ enum Cmd {
     },
     /// 統計を表示する
     Stats,
+    /// systemd・Cloud Hypervisor API・TAP・eBPF mapから実際のVM状態を復元する
+    Observe {
+        /// JSON形式で出力する
+        #[arg(long)]
+        json: bool,
+        /// 不整合が1つでもあれば終了コードを非0にする
+        #[arg(long)]
+        strict: bool,
+    },
     /// (デバッグ) 埋め込まれた BPF オブジェクトを書き出す
     DumpObj {
         #[arg(long, default_value = "/tmp/embedded.bpf.o")]
@@ -159,12 +171,318 @@ fn main() -> Result<()> {
         Cmd::AddRemoteVm { tenant, ip, vtep } => cmd_add_remote_vm(tenant, ip, vtep),
         Cmd::Allow { vm_id, cidr } => cmd_allow(vm_id, &cidr),
         Cmd::Stats => cmd_stats(),
+        Cmd::Observe { json, strict } => cmd_observe(json, strict),
         Cmd::DumpObj { out } => {
             std::fs::write(&out, BPF_OBJ)?;
             println!("wrote {} bytes to {out}", BPF_OBJ.len());
             Ok(())
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+struct ObservedBpfVm {
+    vm_id: u32,
+    tenant_id: u32,
+    ipv4: Ipv4Addr,
+    mac: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ObservedTap {
+    name: String,
+    exists: bool,
+    ifindex: Option<u32>,
+    operstate: Option<String>,
+    bpf_vm: Option<ObservedBpfVm>,
+}
+
+#[derive(Debug, Serialize)]
+struct ObservedVm {
+    vm_id: String,
+    unit: String,
+    active_state: String,
+    sub_state: String,
+    main_pid: u32,
+    api_socket: Option<String>,
+    api_responding: bool,
+    taps: Vec<ObservedTap>,
+    issues: Vec<String>,
+}
+
+impl ObservedVm {
+    fn healthy(&self) -> bool {
+        self.issues.is_empty()
+    }
+}
+
+fn command_stdout(mut command: Command, description: &str) -> Result<String> {
+    let output = command
+        .output()
+        .with_context(|| format!("failed to run {description}"))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "{description} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8(output.stdout).with_context(|| format!("{description} returned non-UTF-8"))
+}
+
+fn systemd_vm_units(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|unit| unit.starts_with("iaas-vm-") && unit.ends_with(".service"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn systemd_properties(output: &str) -> std::collections::HashMap<String, String> {
+    output
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
+}
+
+fn option_values(args: &[String], name: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == name {
+            if let Some(value) = iter.next() {
+                values.push(value.clone());
+            }
+        } else if let Some(value) = arg.strip_prefix(&format!("{name}=")) {
+            values.push(value.to_owned());
+        }
+    }
+    values
+}
+
+fn cloud_hypervisor_runtime(args: &[String]) -> (Option<String>, Vec<String>) {
+    let api_socket = option_values(args, "--api-socket").into_iter().next();
+    let taps = option_values(args, "--net")
+        .into_iter()
+        .filter_map(|net| {
+            net.split(',')
+                .find_map(|field| field.strip_prefix("tap="))
+                .filter(|tap| !tap.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    (api_socket, taps)
+}
+
+fn process_args(pid: u32) -> Result<Vec<String>> {
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .with_context(|| format!("read command line for pid {pid}"))?;
+    Ok(bytes
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect())
+}
+
+fn ping_cloud_hypervisor(socket_path: &str) -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .is_err()
+    {
+        return false;
+    }
+    if stream
+        .write_all(b"GET /api/v1/vmm.ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+
+    let mut status = String::new();
+    BufReader::new(stream).read_line(&mut status).is_ok()
+        && (status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.0 200"))
+}
+
+fn observed_bpf_vm(meta: VmMeta) -> ObservedBpfVm {
+    ObservedBpfVm {
+        vm_id: meta.vm_id,
+        tenant_id: meta.tenant_id,
+        ipv4: Ipv4Addr::from(meta.ipv4.to_ne_bytes()),
+        mac: meta
+            .mac
+            .iter()
+            .map(|octet| format!("{octet:02x}"))
+            .collect::<Vec<_>>()
+            .join(":"),
+    }
+}
+
+fn observe_tap(
+    name: String,
+    vm_by_ifindex: Option<&BpfHashMap<MapData, u32, VmMeta>>,
+) -> ObservedTap {
+    let base = PathBuf::from("/sys/class/net").join(&name);
+    let ifindex = std::fs::read_to_string(base.join("ifindex"))
+        .ok()
+        .and_then(|value| value.trim().parse().ok());
+    let bpf_vm = ifindex.and_then(|index| {
+        vm_by_ifindex
+            .and_then(|map| map.get(&index, 0).ok())
+            .map(observed_bpf_vm)
+    });
+    ObservedTap {
+        exists: base.exists(),
+        ifindex,
+        operstate: std::fs::read_to_string(base.join("operstate"))
+            .ok()
+            .map(|value| value.trim().to_owned()),
+        bpf_vm,
+        name,
+    }
+}
+
+fn observe_vms() -> Result<Vec<ObservedVm>> {
+    let mut list = Command::new("systemctl");
+    list.args([
+        "list-units",
+        "--all",
+        "--type=service",
+        "--no-legend",
+        "--plain",
+        "--no-pager",
+        "iaas-vm-*.service",
+    ]);
+    let units = systemd_vm_units(&command_stdout(list, "systemctl list-units")?);
+    let mut observed = Vec::with_capacity(units.len());
+    let vm_by_ifindex: Option<BpfHashMap<MapData, u32, VmMeta>> = open_pinned("vm_by_ifindex").ok();
+
+    for unit in units {
+        let vm_id = unit
+            .strip_prefix("iaas-vm-")
+            .and_then(|value| value.strip_suffix(".service"))
+            .unwrap_or(&unit)
+            .to_owned();
+        let mut show = Command::new("systemctl");
+        show.args([
+            "show",
+            &unit,
+            "--no-pager",
+            "--property=ActiveState",
+            "--property=SubState",
+            "--property=MainPID",
+        ]);
+        let properties = match command_stdout(show, &format!("systemctl show {unit}")) {
+            Ok(output) => systemd_properties(&output),
+            Err(error) => {
+                log::warn!("unit disappeared while observing: {unit}: {error:#}");
+                continue;
+            }
+        };
+        let active_state = properties.get("ActiveState").cloned().unwrap_or_default();
+        let sub_state = properties.get("SubState").cloned().unwrap_or_default();
+        let main_pid = properties
+            .get("MainPID")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let args = if main_pid > 0 {
+            process_args(main_pid).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let (api_socket, tap_names) = cloud_hypervisor_runtime(&args);
+        let api_responding = api_socket.as_deref().is_some_and(ping_cloud_hypervisor);
+        let taps: Vec<_> = tap_names
+            .into_iter()
+            .map(|tap| observe_tap(tap, vm_by_ifindex.as_ref()))
+            .collect();
+
+        let mut issues = Vec::new();
+        if active_state != "active" || sub_state != "running" {
+            issues.push(format!("unit state is {active_state}/{sub_state}"));
+        }
+        if main_pid == 0 {
+            issues.push("unit has no main process".to_owned());
+        }
+        if api_socket.is_none() {
+            issues.push("--api-socket is missing from the VMM command line".to_owned());
+        } else if !api_responding {
+            issues.push("Cloud Hypervisor API did not answer vmm.ping".to_owned());
+        }
+        if taps.is_empty() {
+            issues.push("no TAP was found in --net arguments".to_owned());
+        }
+        for tap in &taps {
+            if !tap.exists {
+                issues.push(format!("TAP {} does not exist", tap.name));
+            } else if tap.bpf_vm.is_none() {
+                issues.push(format!(
+                    "TAP {} is not registered in vm_by_ifindex",
+                    tap.name
+                ));
+            }
+        }
+
+        observed.push(ObservedVm {
+            vm_id,
+            unit,
+            active_state,
+            sub_state,
+            main_pid,
+            api_socket,
+            api_responding,
+            taps,
+            issues,
+        });
+    }
+
+    Ok(observed)
+}
+
+fn cmd_observe(json: bool, strict: bool) -> Result<()> {
+    let observed = observe_vms()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&observed)?);
+    } else if observed.is_empty() {
+        println!("no IaaS VMs observed");
+    } else {
+        println!(
+            "{:<16} {:<12} {:>7} {:<24} TAP",
+            "vm_id", "state", "pid", "api",
+        );
+        for vm in &observed {
+            let state = format!("{}/{}", vm.active_state, vm.sub_state);
+            let api = if vm.api_responding {
+                "responding"
+            } else {
+                "unavailable"
+            };
+            let taps = vm
+                .taps
+                .iter()
+                .map(|tap| tap.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            println!(
+                "{:<16} {:<12} {:>7} {:<24} {}",
+                vm.vm_id, state, vm.main_pid, api, taps
+            );
+            for issue in &vm.issues {
+                println!("  ! {issue}");
+            }
+        }
+    }
+
+    if strict && observed.iter().any(|vm| !vm.healthy()) {
+        return Err(anyhow!("one or more observed VMs are inconsistent"));
+    }
+    Ok(())
 }
 
 fn ifindex_of(dev: &str) -> Result<u32> {
@@ -422,5 +740,62 @@ mod tests {
             }
             _ => panic!("expected add-remote-vm"),
         }
+    }
+
+    #[test]
+    fn parses_observe_command() {
+        let cli = Cli::try_parse_from(["vmswitch", "observe", "--json", "--strict"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Observe {
+                json: true,
+                strict: true
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_systemd_units_and_properties() {
+        let units = systemd_vm_units(
+            "iaas-vm-one.service loaded active running VM one\nother.service loaded active running Other\niaas-vm-two.service loaded active running VM two\n",
+        );
+        assert_eq!(units, ["iaas-vm-one.service", "iaas-vm-two.service"]);
+
+        let properties = systemd_properties("MainPID=42\nActiveState=active\nSubState=running\n");
+        assert_eq!(properties["MainPID"], "42");
+        assert_eq!(properties["ActiveState"], "active");
+        assert_eq!(properties["SubState"], "running");
+    }
+
+    #[test]
+    fn recovers_api_socket_and_taps_from_process_arguments() {
+        let args = [
+            "cloud-hypervisor",
+            "--api-socket=/run/iaas/vm-1.sock",
+            "--net",
+            "tap=tap-vm1,mac=52:54:00:00:00:01",
+            "--net=tap=tap-vm2,mac=52:54:00:00:00:02",
+        ]
+        .map(str::to_owned);
+
+        let (api_socket, taps) = cloud_hypervisor_runtime(&args);
+        assert_eq!(api_socket.as_deref(), Some("/run/iaas/vm-1.sock"));
+        assert_eq!(taps, ["tap-vm1", "tap-vm2"]);
+    }
+
+    #[test]
+    fn renders_pinned_vm_metadata() {
+        let observed = observed_bpf_vm(VmMeta {
+            vm_id: 1,
+            tenant_id: 7,
+            ipv4: u32::from_ne_bytes([172, 30, 0, 11]),
+            mac: [0x52, 0x54, 0, 0, 0, 0x11],
+            pad: [0; 2],
+            flags: 0,
+        });
+        assert_eq!(observed.vm_id, 1);
+        assert_eq!(observed.tenant_id, 7);
+        assert_eq!(observed.ipv4, Ipv4Addr::new(172, 30, 0, 11));
+        assert_eq!(observed.mac, "52:54:00:00:00:11");
     }
 }
