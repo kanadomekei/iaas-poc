@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Ubuntuがdesired ublk root diskから稼働している間にuserspace serverを
-# 強制終了し、reconcile復旧後にguestのfsync付きheartbeatが再開することを確認する。
+# 繰り返し強制終了し、reconcile復旧後にguestのfsync付きheartbeatが再開することを確認する。
 
 set -euo pipefail
 
@@ -17,6 +17,7 @@ VOLUME_ID=${VOLUME_ID:-ubuntu-recovery-test}
 VM_ID=${VM_ID:-ublk-ubuntu-recovery-test}
 BOOT_TIMEOUT_SECONDS=${BOOT_TIMEOUT_SECONDS:-300}
 RECOVERY_TIMEOUT_SECONDS=${RECOVERY_TIMEOUT_SECONDS:-60}
+RECOVERY_CYCLES=${RECOVERY_CYCLES:-3}
 DEVICE="/dev/ublkb${DEVICE_ID}"
 VOLUME_UNIT="iaas-ublk-${VOLUME_ID}.service"
 VM_UNIT="iaas-vm-${VM_ID}.service"
@@ -59,12 +60,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-for cmd in "$BIN" "$RUBLK" "$CLOUD_HYPERVISOR" awk curl grep jq mcopy mkdosfs qemu-img realpath sha256sum systemctl tail; do
+for cmd in "$BIN" "$RUBLK" "$CLOUD_HYPERVISOR" awk curl date grep jq mcopy mkdosfs qemu-img realpath sha256sum systemctl tail; do
   command -v "$cmd" >/dev/null || { echo "$cmd が必要です" >&2; exit 1; }
 done
-for timeout in "$BOOT_TIMEOUT_SECONDS" "$RECOVERY_TIMEOUT_SECONDS"; do
-  [[ "$timeout" =~ ^[1-9][0-9]*$ ]] \
-    || { echo "timeoutは正の整数にしてください" >&2; exit 1; }
+for value in "$BOOT_TIMEOUT_SECONDS" "$RECOVERY_TIMEOUT_SECONDS" "$RECOVERY_CYCLES"; do
+  [[ "$value" =~ ^[1-9][0-9]*$ ]] \
+    || { echo "timeoutとRECOVERY_CYCLESは正の整数にしてください" >&2; exit 1; }
 done
 [[ -c /dev/kvm ]] || { echo "/dev/kvmがありません" >&2; exit 1; }
 [[ ! -e "$DEVICE" ]] || { echo "$DEVICE は既に存在します" >&2; exit 1; }
@@ -221,61 +222,72 @@ done
   exit 1
 }
 
-FIRST_PID=$(systemctl show --property=MainPID --value "$VOLUME_UNIT")
-[[ "$FIRST_PID" -gt 0 ]] || { echo "$VOLUME_UNIT has no MainPID" >&2; exit 1; }
+CURRENT_PID=$(systemctl show --property=MainPID --value "$VOLUME_UNIT")
+[[ "$CURRENT_PID" -gt 0 ]] || { echo "$VOLUME_UNIT has no MainPID" >&2; exit 1; }
+MAX_RECOVERY_MS=0
 
-echo "rublk MainPID $FIRST_PID をSIGKILL"
-systemctl kill --kill-whom=main --signal=SIGKILL "$VOLUME_UNIT"
-for _ in $(seq 1 100); do
-  "$RUBLK" list --number "$DEVICE_ID" 2>/dev/null | grep -q 'state QUIESCED' && break
-  sleep 0.1
-done
-"$RUBLK" list --number "$DEVICE_ID" | grep -q 'state QUIESCED'
-systemctl is-active --quiet "$VM_UNIT"
-QUIESCED_HEARTBEAT=$(latest_heartbeat)
-echo "device state: QUIESCED, guest heartbeat: $QUIESCED_HEARTBEAT"
+for cycle in $(seq 1 "$RECOVERY_CYCLES"); do
+  echo "recovery cycle $cycle/$RECOVERY_CYCLES: rublk MainPID $CURRENT_PID をSIGKILL"
+  RECOVERY_STARTED_MS=$(date +%s%3N)
+  systemctl kill --kill-whom=main --signal=SIGKILL "$VOLUME_UNIT"
+  for _ in $(seq 1 100); do
+    "$RUBLK" list --number "$DEVICE_ID" 2>/dev/null | grep -q 'state QUIESCED' && break
+    sleep 0.1
+  done
+  "$RUBLK" list --number "$DEVICE_ID" | grep -q 'state QUIESCED'
+  systemctl is-active --quiet "$VM_UNIT"
+  QUIESCED_HEARTBEAT=$(latest_heartbeat)
+  echo "device state: QUIESCED, guest heartbeat: $QUIESCED_HEARTBEAT"
 
-echo "reconcile --applyでublk volumeを復旧"
-if ! RECOVER_REPORT=$("$BIN" reconcile --desired "$DESIRED" --apply --json); then
-  jq . <<<"$RECOVER_REPORT" >&2 || echo "$RECOVER_REPORT" >&2
-  exit 1
-fi
-jq -e '.blockers == [] and .volume_changes[0].applied == true' \
-  <<<"$RECOVER_REPORT" >/dev/null
-"$RUBLK" list --number "$DEVICE_ID" | grep -q 'state LIVE'
-systemctl is-active --quiet "$VOLUME_UNIT"
-
-SECOND_PID=$(systemctl show --property=MainPID --value "$VOLUME_UNIT")
-[[ "$SECOND_PID" -gt 0 && "$SECOND_PID" -ne "$FIRST_PID" ]] || {
-  echo "reconcile recovery has no new rublk MainPID" >&2
-  exit 1
-}
-
-recovered=false
-for _ in $(seq 1 "$RECOVERY_TIMEOUT_SECONDS"); do
-  AFTER_HEARTBEAT=$(latest_heartbeat)
-  if [[ "$AFTER_HEARTBEAT" -gt "$QUIESCED_HEARTBEAT" ]]; then
-    recovered=true
-    break
+  echo "reconcile --applyでublk volumeを復旧"
+  if ! RECOVER_REPORT=$("$BIN" reconcile --desired "$DESIRED" --apply --json); then
+    jq . <<<"$RECOVER_REPORT" >&2 || echo "$RECOVER_REPORT" >&2
+    exit 1
   fi
-  systemctl is-active --quiet "$VM_UNIT" || {
-    echo "$VM_UNIT exited while waiting for recovered guest I/O" >&2
-    systemctl --no-pager --full status "$VM_UNIT" >&2 || true
+  jq -e '.blockers == [] and .volume_changes[0].applied == true' \
+    <<<"$RECOVER_REPORT" >/dev/null
+  "$RUBLK" list --number "$DEVICE_ID" | grep -q 'state LIVE'
+  systemctl is-active --quiet "$VOLUME_UNIT"
+
+  NEXT_PID=$(systemctl show --property=MainPID --value "$VOLUME_UNIT")
+  [[ "$NEXT_PID" -gt 0 && "$NEXT_PID" -ne "$CURRENT_PID" ]] || {
+    echo "reconcile recovery has no new rublk MainPID" >&2
     exit 1
   }
-  sleep 1
+
+  recovered=false
+  for _ in $(seq 1 "$RECOVERY_TIMEOUT_SECONDS"); do
+    AFTER_HEARTBEAT=$(latest_heartbeat)
+    if [[ "$AFTER_HEARTBEAT" -gt "$QUIESCED_HEARTBEAT" ]]; then
+      recovered=true
+      break
+    fi
+    systemctl is-active --quiet "$VM_UNIT" || {
+      echo "$VM_UNIT exited while waiting for recovered guest I/O" >&2
+      systemctl --no-pager --full status "$VM_UNIT" >&2 || true
+      exit 1
+    }
+    sleep 1
+  done
+  [[ "$recovered" == true ]] || {
+    echo "guest I/O did not resume within $RECOVERY_TIMEOUT_SECONDS seconds" >&2
+    tail -100 "$SERIAL_LOG" >&2 || true
+    exit 1
+  }
+
+  RECOVERY_FINISHED_MS=$(date +%s%3N)
+  RECOVERY_MS=$((RECOVERY_FINISHED_MS - RECOVERY_STARTED_MS))
+  if (( RECOVERY_MS > MAX_RECOVERY_MS )); then
+    MAX_RECOVERY_MS=$RECOVERY_MS
+  fi
+  echo "cycle $cycle: device LIVE, rublk MainPID $CURRENT_PID -> $NEXT_PID"
+  echo "cycle $cycle: guest heartbeat $QUIESCED_HEARTBEAT -> $AFTER_HEARTBEAT, recovery ${RECOVERY_MS}ms"
+  CURRENT_PID=$NEXT_PID
 done
-[[ "$recovered" == true ]] || {
-  echo "guest I/O did not resume within $RECOVERY_TIMEOUT_SECONDS seconds" >&2
-  tail -100 "$SERIAL_LOG" >&2 || true
-  exit 1
-}
 
 curl --unix-socket "$API_SOCKET" -fsS http://localhost/api/v1/vm.info -o "$VM_INFO"
 jq -e '.state == "Running"' "$VM_INFO" >/dev/null
 jq -e --arg device "$DEVICE" '[.. | strings] | index($device) != null' \
   "$VM_INFO" >/dev/null
 
-echo "device state: LIVE, rublk MainPID: $FIRST_PID -> $SECOND_PID"
-echo "guest heartbeat: $QUIESCED_HEARTBEAT -> $AFTER_HEARTBEAT"
-echo "PASS: Ubuntu guest I/O recovered after ublk userspace server failure"
+echo "PASS: Ubuntu guest I/O recovered across $RECOVERY_CYCLES ublk failures (max ${MAX_RECOVERY_MS}ms)"

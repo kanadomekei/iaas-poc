@@ -98,7 +98,7 @@ sudo ./target/release/vmswitch agent \
 - Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **24項目すべて通過**
 - desired volumeのmissing起動・QUIESCED復旧と、ublk diskを接続したCloud HypervisorのRunning・データ保持を確認
 - logical sector 512のdesired ublk volumeをroot diskとしてUbuntu Nobleを起動し、cloud-init完了を確認
-- 稼働中Ubuntuのrublk serverをSIGKILLし、QUIESCEDからreconcileで復旧後にguestのfsync付きroot disk I/O再開を確認
+- 稼働中Ubuntuのrublk serverを3回連続でSIGKILLし、各回QUIESCEDからreconcileで復旧後にguestのfsync付きroot disk I/O再開を確認（SIGKILLからheartbeat再開まで最大2498ms）
 - IPv4/ARPアンチスプーフィング、ローカル/リモートのテナント分離、SG、VXLAN往復、MTU 1450、誤VNI、未登録宛先、偽装VTEPをカウンタで確認
 - systemd transient serviceとして2台の実VMを起動し、agentによるmissing VMのTAP・eBPF・SG・systemd起動、稼働VMのSG追加・削除、TC `from_vm`欠落の観測・再attach、状態復元、同一tenant間のlocal redirect、systemd再起動、1台停止中も別VMのtenant driftを修復できる障害分離、SSH、host↔VM通信、guest内からのIP偽装dropを確認
 
