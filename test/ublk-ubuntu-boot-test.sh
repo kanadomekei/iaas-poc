@@ -38,6 +38,7 @@ FIRMWARE_SHA256=9fb511fc0dd423d90a79615a90a8ace9b9e078b4a115ea2c459e0ac2f4e60218
 FIRMWARE="$CACHE_DIR/CLOUDHV.fd"
 volume_owned=false
 vm_owned=false
+RAW_TEMPLATE_PART=""
 
 cleanup() {
   status=$?
@@ -53,6 +54,9 @@ cleanup() {
   fi
   if [[ "$API_DIR" == /run/iaas-poc-ublk-ubuntu.* ]]; then
     rm -rf "$API_DIR"
+  fi
+  if [[ -n "$RAW_TEMPLATE_PART" && "$RAW_TEMPLATE_PART" == "$CACHE_DIR"/*.raw.part.* ]]; then
+    rm -f "$RAW_TEMPLATE_PART"
   fi
   return "$status"
 }
@@ -92,8 +96,17 @@ if [[ ! -f "$SOURCE_IMAGE" ]] \
   mv "$SOURCE_IMAGE.part" "$SOURCE_IMAGE"
 fi
 
-echo "Ubuntu Noble imageをraw backing fileへ変換"
-qemu-img convert -f qcow2 -O raw "$SOURCE_IMAGE" "$BACKING_FILE"
+RAW_TEMPLATE="$CACHE_DIR/ubuntu-noble-${EXPECTED}.raw"
+if [[ ! -f "$RAW_TEMPLATE" ]]; then
+  echo "Ubuntu Noble imageをcached raw templateへ変換"
+  RAW_TEMPLATE_PART="$RAW_TEMPLATE.part.$$"
+  qemu-img convert -f qcow2 -O raw "$SOURCE_IMAGE" "$RAW_TEMPLATE_PART"
+  chmod 0444 "$RAW_TEMPLATE_PART"
+  mv "$RAW_TEMPLATE_PART" "$RAW_TEMPLATE"
+  RAW_TEMPLATE_PART=""
+else
+  echo "cached raw templateを使用: $RAW_TEMPLATE"
+fi
 
 cat >"$RUN_DIR/meta-data" <<EOF
 instance-id: iaas-poc-ublk-ubuntu
@@ -123,6 +136,7 @@ cat >"$DESIRED" <<EOF
       "device_id": $DEVICE_ID,
       "rublk": "$RUBLK",
       "backing_file": "$BACKING_FILE",
+      "source_template": "$RAW_TEMPLATE",
       "logical_block_size": 512,
       "buffered_io": false
     }
@@ -131,10 +145,16 @@ cat >"$DESIRED" <<EOF
 }
 EOF
 
-echo "Ubuntu root diskをdesired ublk volumeとして起動"
 volume_owned=true
-REPORT=$("$BIN" reconcile --desired "$DESIRED" --apply --json)
-jq -e '.volume_changes[0].applied == true' <<<"$REPORT" >/dev/null
+echo "cached raw templateからUbuntu root backing fileをprovision"
+PROVISION_REPORT=$("$BIN" reconcile --desired "$DESIRED" --apply --json)
+jq -e '.volume_changes[0].resource == "volume_backing" and .volume_changes[0].applied == true' \
+  <<<"$PROVISION_REPORT" >/dev/null
+
+echo "Ubuntu root diskをdesired ublk volumeとして起動"
+START_REPORT=$("$BIN" reconcile --desired "$DESIRED" --apply --json)
+jq -e '.volume_changes[0].resource == "volume_runtime" and .volume_changes[0].applied == true' \
+  <<<"$START_REPORT" >/dev/null
 
 echo "Ubuntu guestをublk root diskから起動"
 vm_owned=true

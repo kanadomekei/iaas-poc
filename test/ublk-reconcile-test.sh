@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# desired.jsonからublk volumeのmissing起動とQUIESCED復旧を確認する。
+# desired.jsonからtemplateのvolume backing作成、ublk volumeのmissing起動、
+# QUIESCED復旧を確認する。
 # デバイスはマウントせず、raw I/Oだけを行う。
 
 set -euo pipefail
@@ -17,6 +18,7 @@ DEVICE="/dev/ublkb${DEVICE_ID}"
 UNIT="iaas-ublk-${VOLUME_ID}.service"
 WORK_DIR=$(mktemp -d /var/tmp/iaas-poc-ublk-reconcile.XXXXXX)
 BACKING_FILE="$WORK_DIR/backing.raw"
+TEMPLATE_FILE="$WORK_DIR/template.raw"
 PATTERN_FILE="$WORK_DIR/pattern.bin"
 OBSERVED_FILE="$WORK_DIR/observed.bin"
 DESIRED="$WORK_DIR/desired.json"
@@ -38,7 +40,7 @@ done
 [[ ! -e "$DEVICE" ]] || { echo "$DEVICE は既に存在します" >&2; exit 1; }
 
 RUBLK=$(realpath "$(command -v "$RUBLK")")
-fallocate -l 64M "$BACKING_FILE"
+fallocate -l 64M "$TEMPLATE_FILE"
 dd if=/dev/urandom of="$PATTERN_FILE" bs=4096 count=1 status=none
 
 cat >"$DESIRED" <<EOF
@@ -49,6 +51,7 @@ cat >"$DESIRED" <<EOF
       "device_id": $DEVICE_ID,
       "rublk": "$RUBLK",
       "backing_file": "$BACKING_FILE",
+      "source_template": "$TEMPLATE_FILE",
       "buffered_io": false
     }
   ],
@@ -56,9 +59,17 @@ cat >"$DESIRED" <<EOF
 }
 EOF
 
+echo "missing backing fileをtemplateからprovision"
+PROVISION_REPORT=$("$BIN" reconcile --desired "$DESIRED" --apply --json)
+jq -e '.volume_changes[0].resource == "volume_backing" and .volume_changes[0].applied == true' \
+  <<<"$PROVISION_REPORT" >/dev/null
+[[ -f "$BACKING_FILE" ]] || { echo "$BACKING_FILE was not provisioned" >&2; exit 1; }
+cmp "$TEMPLATE_FILE" "$BACKING_FILE"
+
 echo "missing volumeをreconcile --applyで起動"
 START_REPORT=$("$BIN" reconcile --desired "$DESIRED" --apply --json)
-jq -e '.volume_changes[0].applied == true' <<<"$START_REPORT" >/dev/null
+jq -e '.volume_changes[0].resource == "volume_runtime" and .volume_changes[0].applied == true' \
+  <<<"$START_REPORT" >/dev/null
 LIVE_REPORT=$("$BIN" reconcile --desired "$DESIRED" --json)
 jq -e '.converged == true and (.volume_changes | length == 0)' \
   <<<"$LIVE_REPORT" >/dev/null

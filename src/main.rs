@@ -273,6 +273,8 @@ struct DesiredVolume {
     rublk: PathBuf,
     backing_file: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_template: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     logical_block_size: Option<u32>,
     #[serde(default)]
     buffered_io: bool,
@@ -399,6 +401,8 @@ struct ObservedVolume {
     sub_state: String,
     main_pid: u32,
     state: ObservedVolumeState,
+    backing_file_exists: bool,
+    backing_file_regular: bool,
 }
 
 fn command_stdout(mut command: Command, description: &str) -> Result<String> {
@@ -697,6 +701,9 @@ fn observe_volume(expected: &DesiredVolume) -> ObservedVolume {
     let device_exists = std::fs::metadata(&device)
         .ok()
         .is_some_and(|metadata| metadata.file_type().is_block_device());
+    let backing_metadata = std::fs::metadata(&expected.backing_file).ok();
+    let backing_file_exists = backing_metadata.is_some();
+    let backing_file_regular = backing_metadata.is_some_and(|metadata| metadata.is_file());
 
     let mut show = Command::new("systemctl");
     show.args([
@@ -751,6 +758,8 @@ fn observe_volume(expected: &DesiredVolume) -> ObservedVolume {
         sub_state,
         main_pid,
         state,
+        backing_file_exists,
+        backing_file_regular,
     }
 }
 
@@ -841,6 +850,20 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
                 "backing_file must be an absolute path for volume {}",
                 volume.volume_id
             ));
+        }
+        if let Some(source_template) = &volume.source_template {
+            if !source_template.is_absolute() {
+                return Err(anyhow!(
+                    "source_template must be an absolute path for volume {}",
+                    volume.volume_id
+                ));
+            }
+            if source_template == &volume.backing_file {
+                return Err(anyhow!(
+                    "source_template and backing_file must differ for volume {}",
+                    volume.volume_id
+                ));
+            }
         }
         if volume
             .logical_block_size
@@ -937,6 +960,13 @@ fn validate_launch_path(vm_id: &str, kind: &str, path: &std::path::Path) -> Resu
 }
 
 fn validate_launch_prerequisites(vm: &DesiredVm) -> Result<()> {
+    validate_launch_prerequisites_allowing(vm, &std::collections::HashSet::new())
+}
+
+fn validate_launch_prerequisites_allowing(
+    vm: &DesiredVm,
+    allowed_missing_disks: &std::collections::HashSet<PathBuf>,
+) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let Some(launch) = &vm.launch else {
@@ -981,9 +1011,20 @@ fn validate_launch_prerequisites(vm: &DesiredVm) -> Result<()> {
         ));
     }
     for disk in &launch.disks {
-        let metadata = std::fs::metadata(&disk.path).with_context(|| {
-            format!("stat launch disk for {}: {}", vm.vm_id, disk.path.display())
-        })?;
+        let metadata = match std::fs::metadata(&disk.path) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && allowed_missing_disks.contains(&disk.path) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("stat launch disk for {}: {}", vm.vm_id, disk.path.display())
+                });
+            }
+        };
         if !metadata.is_file() && !metadata.file_type().is_block_device() {
             return Err(anyhow!(
                 "launch disk is not a regular file or block device for {}: {}",
@@ -1013,23 +1054,73 @@ fn validate_all_launch_prerequisites(desired: &DesiredState) -> Result<()> {
                 volume.rublk.display()
             ));
         }
-        let backing = std::fs::metadata(&volume.backing_file).with_context(|| {
-            format!(
-                "stat backing_file for volume {}: {}",
-                volume.volume_id,
-                volume.backing_file.display()
-            )
-        })?;
-        if !backing.is_file() {
-            return Err(anyhow!(
-                "backing_file is not a regular file for volume {}: {}",
-                volume.volume_id,
-                volume.backing_file.display()
-            ));
+        match std::fs::metadata(&volume.backing_file) {
+            Ok(backing) if backing.is_file() => {}
+            Ok(_) => {
+                return Err(anyhow!(
+                    "backing_file is not a regular file for volume {}: {}",
+                    volume.volume_id,
+                    volume.backing_file.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let source = volume.source_template.as_ref().ok_or_else(|| {
+                    anyhow!(
+                        "backing_file is missing and source_template is not configured for volume {}: {}",
+                        volume.volume_id,
+                        volume.backing_file.display()
+                    )
+                })?;
+                let source_metadata = std::fs::metadata(source).with_context(|| {
+                    format!(
+                        "stat source_template for volume {}: {}",
+                        volume.volume_id,
+                        source.display()
+                    )
+                })?;
+                if !source_metadata.is_file() {
+                    return Err(anyhow!(
+                        "source_template is not a regular file for volume {}: {}",
+                        volume.volume_id,
+                        source.display()
+                    ));
+                }
+                let parent = volume.backing_file.parent().ok_or_else(|| {
+                    anyhow!(
+                        "backing_file has no parent directory for volume {}: {}",
+                        volume.volume_id,
+                        volume.backing_file.display()
+                    )
+                })?;
+                if !std::fs::metadata(parent)
+                    .with_context(|| format!("stat volume directory {}", parent.display()))?
+                    .is_dir()
+                {
+                    return Err(anyhow!(
+                        "backing_file parent is not a directory for volume {}: {}",
+                        volume.volume_id,
+                        parent.display()
+                    ));
+                }
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "stat backing_file for volume {}: {}",
+                        volume.volume_id,
+                        volume.backing_file.display()
+                    )
+                });
+            }
         }
     }
+    let allowed_missing_disks = desired
+        .volumes
+        .iter()
+        .map(|volume| PathBuf::from(format!("/dev/ublkb{}", volume.device_id)))
+        .collect();
     for vm in &desired.vms {
-        validate_launch_prerequisites(vm)?;
+        validate_launch_prerequisites_allowing(vm, &allowed_missing_disks)?;
     }
     Ok(())
 }
@@ -1264,6 +1355,127 @@ fn wait_for_volume(expected: &DesiredVolume, wanted: ObservedVolumeState) -> boo
     false
 }
 
+fn provision_volume_backing(volume: &DesiredVolume) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    if std::fs::symlink_metadata(&volume.backing_file).is_ok() {
+        return Err(anyhow!(
+            "refusing to overwrite existing backing_file for volume {}: {}",
+            volume.volume_id,
+            volume.backing_file.display()
+        ));
+    }
+    validate_all_launch_prerequisites(&DesiredState {
+        volumes: vec![DesiredVolume {
+            volume_id: volume.volume_id.clone(),
+            device_id: volume.device_id,
+            rublk: volume.rublk.clone(),
+            backing_file: volume.backing_file.clone(),
+            source_template: volume.source_template.clone(),
+            logical_block_size: volume.logical_block_size,
+            buffered_io: volume.buffered_io,
+        }],
+        vms: Vec::new(),
+    })?;
+    let source = volume.source_template.as_ref().ok_or_else(|| {
+        anyhow!(
+            "volume {} has no source_template for provisioning",
+            volume.volume_id
+        )
+    })?;
+    let parent = volume.backing_file.parent().ok_or_else(|| {
+        anyhow!(
+            "backing_file has no parent directory: {}",
+            volume.backing_file.display()
+        )
+    })?;
+    let file_name = volume
+        .backing_file
+        .file_name()
+        .ok_or_else(|| anyhow!("backing_file must have a file name"))?
+        .to_string_lossy();
+
+    let mut temporary_path = None;
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!(
+            ".{file_name}.provision.{}.{}",
+            std::process::id(),
+            attempt
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                drop(file);
+                temporary_path = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("reserve temporary volume backing file"),
+        }
+    }
+    let temporary_path = temporary_path
+        .ok_or_else(|| anyhow!("could not allocate a temporary volume backing file"))?;
+
+    let result = (|| -> Result<()> {
+        let mut copy = Command::new("cp");
+        copy.args([
+            "--reflink=auto",
+            "--sparse=always",
+            "--no-preserve=mode,ownership,timestamps",
+            "--",
+        ])
+        .arg(source)
+        .arg(&temporary_path);
+        run_checked(
+            copy,
+            &format!(
+                "clone template {} for volume {}",
+                source.display(),
+                volume.volume_id
+            ),
+        )?;
+
+        let source_len = std::fs::metadata(source)?.len();
+        let copied = std::fs::metadata(&temporary_path)?;
+        if !copied.is_file() || copied.len() != source_len {
+            return Err(anyhow!(
+                "provisioned backing file size mismatch for volume {}: expected {}, got {}",
+                volume.volume_id,
+                source_len,
+                copied.len()
+            ));
+        }
+        std::fs::set_permissions(&temporary_path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&temporary_path)?
+            .sync_all()?;
+
+        // hard_link publishes a fully synced inode atomically and refuses to replace an
+        // existing target.  Both paths are in the same directory, so EXDEV is impossible.
+        std::fs::hard_link(&temporary_path, &volume.backing_file).with_context(|| {
+            format!(
+                "publish provisioned backing file without overwriting {}",
+                volume.backing_file.display()
+            )
+        })?;
+        std::fs::File::open(parent)?.sync_all()?;
+        std::fs::remove_file(&temporary_path)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary_path);
+    }
+    result
+}
+
 fn start_volume(volume: &DesiredVolume) -> Result<()> {
     validate_all_launch_prerequisites(&DesiredState {
         volumes: vec![DesiredVolume {
@@ -1271,6 +1483,7 @@ fn start_volume(volume: &DesiredVolume) -> Result<()> {
             device_id: volume.device_id,
             rublk: volume.rublk.clone(),
             backing_file: volume.backing_file.clone(),
+            source_template: volume.source_template.clone(),
             logical_block_size: volume.logical_block_size,
             buffered_io: volume.buffered_io,
         }],
@@ -1395,6 +1608,60 @@ fn reconcile_volumes(
             ));
             continue;
         };
+        if !actual.backing_file_exists {
+            if actual.state != ObservedVolumeState::Missing
+                || actual.device_exists
+                || actual.active_state == "active"
+                || actual.main_pid > 0
+            {
+                report.blockers.push(format!(
+                    "volume {} backing_file is missing while its runtime still exists; refusing to provision replacement data: {}",
+                    expected.volume_id,
+                    expected.backing_file.display()
+                ));
+                continue;
+            }
+            let Some(source) = &expected.source_template else {
+                report.blockers.push(format!(
+                    "volume {} backing_file is missing and source_template is not configured: {}",
+                    expected.volume_id,
+                    expected.backing_file.display()
+                ));
+                continue;
+            };
+            let mut applied = false;
+            if apply {
+                match provision_volume_backing(expected) {
+                    Ok(()) => {
+                        applied = true;
+                        awaiting_observation = true;
+                    }
+                    Err(error) => report.blockers.push(format!(
+                        "failed to provision backing_file for volume {}: {error:#}",
+                        expected.volume_id
+                    )),
+                }
+            }
+            report.volume_changes.push(VolumeReconcileChange {
+                volume_id: expected.volume_id.clone(),
+                resource: "volume_backing",
+                device: expected.backing_file.display().to_string(),
+                reason: format!(
+                    "backing_file is missing; provision from {}",
+                    source.display()
+                ),
+                applied,
+            });
+            continue;
+        }
+        if !actual.backing_file_regular {
+            report.blockers.push(format!(
+                "volume {} backing_file is not a regular file: {}",
+                expected.volume_id,
+                expected.backing_file.display()
+            ));
+            continue;
+        }
         let mut planned = None;
         match actual.state {
             ObservedVolumeState::Missing => {
@@ -2244,6 +2511,7 @@ mod tests {
             device_id: 0,
             rublk: PathBuf::from("/usr/local/bin/rublk"),
             backing_file: PathBuf::from("/var/lib/iaas/volumes/root.raw"),
+            source_template: None,
             logical_block_size: None,
             buffered_io: false,
         }
@@ -2261,6 +2529,8 @@ mod tests {
             sub_state: if owned { "running" } else { "dead" }.to_owned(),
             main_pid: if owned { 42 } else { 0 },
             state,
+            backing_file_exists: true,
+            backing_file_regular: true,
         }
     }
 
@@ -2284,6 +2554,66 @@ mod tests {
         assert_eq!(report.volume_changes[0].resource, "volume_runtime");
         assert!(report.volume_changes[0].reason.contains("missing"));
         assert!(!report.volume_changes[0].applied);
+    }
+
+    #[test]
+    fn reconcile_plans_missing_backing_file_provisioning_first() {
+        let mut desired = desired_volume_fixture();
+        desired.source_template = Some(PathBuf::from("/var/lib/iaas/templates/base.raw"));
+        let mut observed = observed_volume_fixture(ObservedVolumeState::Missing);
+        observed.backing_file_exists = false;
+        observed.backing_file_regular = false;
+        let state = DesiredState {
+            volumes: vec![desired],
+            vms: Vec::new(),
+        };
+        let mut report = reconcile(&state, &[], &ObservedSgPolicies::new(), false);
+        reconcile_volumes(&state.volumes, &[observed], false, &mut report);
+
+        assert!(!report.converged);
+        assert!(report.blockers.is_empty());
+        assert_eq!(report.volume_changes.len(), 1);
+        assert_eq!(report.volume_changes[0].resource, "volume_backing");
+        assert!(report.volume_changes[0].reason.contains("base.raw"));
+        assert!(!report.volume_changes[0].applied);
+    }
+
+    #[test]
+    fn reconcile_blocks_missing_backing_without_template() {
+        let state = DesiredState {
+            volumes: vec![desired_volume_fixture()],
+            vms: Vec::new(),
+        };
+        let mut observed = observed_volume_fixture(ObservedVolumeState::Missing);
+        observed.backing_file_exists = false;
+        observed.backing_file_regular = false;
+        let mut report = reconcile(&state, &[], &ObservedSgPolicies::new(), false);
+        reconcile_volumes(&state.volumes, &[observed], false, &mut report);
+
+        assert!(!report.converged);
+        assert!(report.volume_changes.is_empty());
+        assert_eq!(report.blockers.len(), 1);
+        assert!(report.blockers[0].contains("source_template is not configured"));
+    }
+
+    #[test]
+    fn reconcile_refuses_to_replace_missing_backing_for_live_volume() {
+        let mut desired = desired_volume_fixture();
+        desired.source_template = Some(PathBuf::from("/var/lib/iaas/templates/base.raw"));
+        let state = DesiredState {
+            volumes: vec![desired],
+            vms: Vec::new(),
+        };
+        let mut observed = observed_volume_fixture(ObservedVolumeState::Live);
+        observed.backing_file_exists = false;
+        observed.backing_file_regular = false;
+        let mut report = reconcile(&state, &[], &ObservedSgPolicies::new(), false);
+        reconcile_volumes(&state.volumes, &[observed], false, &mut report);
+
+        assert!(!report.converged);
+        assert!(report.volume_changes.is_empty());
+        assert_eq!(report.blockers.len(), 1);
+        assert!(report.blockers[0].contains("runtime still exists"));
     }
 
     #[test]
@@ -2539,6 +2869,114 @@ mod tests {
 
         desired.volumes[0].logical_block_size = Some(256);
         assert!(validate_desired_state(&desired).is_err());
+    }
+
+    #[test]
+    fn desired_state_validates_volume_source_template() {
+        let mut desired = desired_fixture();
+        desired.volumes = vec![desired_volume_fixture()];
+
+        desired.volumes[0].source_template = Some(PathBuf::from("relative.raw"));
+        assert!(validate_desired_state(&desired).is_err());
+
+        desired.volumes[0].source_template = Some(desired.volumes[0].backing_file.clone());
+        assert!(validate_desired_state(&desired).is_err());
+
+        desired.volumes[0].source_template =
+            Some(PathBuf::from("/var/lib/iaas/templates/base.raw"));
+        assert!(validate_desired_state(&desired).is_ok());
+    }
+
+    #[test]
+    fn provisions_volume_backing_without_overwriting() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = test_directory("volume-provision");
+        std::fs::create_dir(&directory).unwrap();
+        let rublk = directory.join("rublk");
+        let source = directory.join("template.raw");
+        let backing = directory.join("volume.raw");
+        std::fs::write(&rublk, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&rublk, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&source, b"immutable template data").unwrap();
+        let volume = DesiredVolume {
+            volume_id: "provisioned-root".to_owned(),
+            device_id: 0,
+            rublk,
+            backing_file: backing.clone(),
+            source_template: Some(source.clone()),
+            logical_block_size: Some(512),
+            buffered_io: false,
+        };
+
+        provision_volume_backing(&volume).unwrap();
+        assert_eq!(std::fs::read(&backing).unwrap(), b"immutable template data");
+        assert_eq!(
+            std::fs::metadata(&backing).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::write(&backing, b"guest changed data").unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), b"immutable template data");
+        assert!(provision_volume_backing(&volume).is_err());
+        assert_eq!(std::fs::read(&backing).unwrap(), b"guest changed data");
+        assert!(!std::fs::read_dir(&directory)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains(".provision.")));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn desired_prerequisites_allow_future_ublk_launch_disk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = test_directory("future-ublk-disk");
+        std::fs::create_dir(&directory).unwrap();
+        let rublk = directory.join("rublk");
+        let vmm = directory.join("cloud-hypervisor");
+        let firmware = directory.join("firmware.fd");
+        let source = directory.join("template.raw");
+        for executable in [&rublk, &vmm] {
+            std::fs::write(executable, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(&firmware, b"firmware").unwrap();
+        std::fs::write(&source, b"template").unwrap();
+        let device_id = u32::MAX;
+        let desired = DesiredState {
+            volumes: vec![DesiredVolume {
+                volume_id: "future-root".to_owned(),
+                device_id,
+                rublk,
+                backing_file: directory.join("future.raw"),
+                source_template: Some(source),
+                logical_block_size: Some(512),
+                buffered_io: false,
+            }],
+            vms: vec![DesiredVm {
+                vm_id: "future-vm".to_owned(),
+                dataplane_vm_id: 1,
+                tenant_id: 7,
+                ipv4: Ipv4Addr::new(172, 30, 0, 11),
+                mac: "52:54:00:00:00:11".to_owned(),
+                tap: "tap-future".to_owned(),
+                egress_allow: Vec::new(),
+                launch: Some(DesiredLaunch {
+                    cloud_hypervisor: vmm,
+                    firmware,
+                    disks: vec![DesiredDisk {
+                        path: PathBuf::from(format!("/dev/ublkb{device_id}")),
+                        readonly: false,
+                    }],
+                    bridge: "lo".to_owned(),
+                    cpus: 1,
+                    memory_mib: 128,
+                }),
+            }],
+        };
+
+        validate_all_launch_prerequisites(&desired).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
