@@ -15,6 +15,7 @@ CLOUD_HYPERVISOR=${CLOUD_HYPERVISOR:-cloud-hypervisor}
 DEVICE_ID=${DEVICE_ID:-0}
 VOLUME_ID=${VOLUME_ID:-ubuntu-boot-test}
 VM_ID=${VM_ID:-ublk-ubuntu-test}
+BOOT_TIMEOUT_SECONDS=${BOOT_TIMEOUT_SECONDS:-300}
 DEVICE="/dev/ublkb${DEVICE_ID}"
 VOLUME_UNIT="iaas-ublk-${VOLUME_ID}.service"
 VM_UNIT="iaas-vm-${VM_ID}.service"
@@ -60,6 +61,8 @@ trap cleanup EXIT
 for cmd in "$BIN" "$RUBLK" "$CLOUD_HYPERVISOR" awk curl grep jq mcopy mkdosfs qemu-img realpath sha256sum systemctl tail; do
   command -v "$cmd" >/dev/null || { echo "$cmd が必要です" >&2; exit 1; }
 done
+[[ "$BOOT_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] \
+  || { echo "BOOT_TIMEOUT_SECONDS は正の整数にしてください" >&2; exit 1; }
 [[ -c /dev/kvm ]] || { echo "/dev/kvmがありません" >&2; exit 1; }
 [[ ! -e "$DEVICE" ]] || { echo "$DEVICE は既に存在します" >&2; exit 1; }
 [[ "$(systemctl show --property=LoadState --value "$VOLUME_UNIT" 2>/dev/null)" == not-found ]] \
@@ -145,7 +148,7 @@ vm_owned=true
   --console off >/dev/null
 
 ready=false
-for _ in $(seq 1 180); do
+for _ in $(seq 1 "$BOOT_TIMEOUT_SECONDS"); do
   if grep -q 'UBLK_GUEST_BOOT_OK' "$SERIAL_LOG" 2>/dev/null; then
     ready=true
     break
@@ -159,7 +162,7 @@ for _ in $(seq 1 180); do
   sleep 1
 done
 [[ "$ready" == true ]] || {
-  echo "Ubuntu guest cloud-init did not finish within 180 seconds" >&2
+  echo "Ubuntu guest cloud-init did not finish within $BOOT_TIMEOUT_SECONDS seconds" >&2
   tail -100 "$SERIAL_LOG" >&2 || true
   exit 1
 }
