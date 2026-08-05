@@ -41,6 +41,7 @@ FIRMWARE_SHA256=9fb511fc0dd423d90a79615a90a8ace9b9e078b4a115ea2c459e0ac2f4e60218
 CH_PID=""
 CH_UNIT="iaas-vm-vm001.service"
 CH_UNIT2="iaas-vm-vm002.service"
+VM2_OWNER="/run/iaas/vm002.vmswitch-owner.json"
 AGENT_UNIT="vmswitch-agent.service"
 pass=0
 fail=0
@@ -307,6 +308,14 @@ if systemctl is-active --quiet "$CH_UNIT" \
   ok "agentがmissing vm002のTAP・eBPF・systemd serviceを作成した"
 else
   ng "agentがmissing vm002を起動できていない"
+fi
+if [ -f "$VM2_OWNER" ]; then
+  ok "agentがvm002の所有checkpointを作成した"
+else
+  ng "agentがvm002の所有checkpointを作成していない"
+  ls -la /run/iaas 2>/dev/null || true
+  journalctl -u "$AGENT_UNIT" --no-pager -n 100 || true
+  exit 1
 fi
 
 CH_PID=$(systemctl show --property=MainPID --value "$CH_UNIT")
@@ -596,7 +605,17 @@ else
 fi
 
 info "T5: vm002の停止がvm001の安全な修復を妨げない"
+[ -f "$VM2_OWNER" ] || {
+  ng "T5開始前にvm002の所有checkpointが消失した"
+  ls -la /run/iaas 2>/dev/null || true
+  exit 1
+}
 "$STOP_VM" vm002
+[ -f "$VM2_OWNER" ] || {
+  ng "vm002のsystemd停止で所有checkpointが消失した"
+  ls -la /run/iaas 2>/dev/null || true
+  exit 1
+}
 "$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant 98 --ip "$VM_IP" --mac "$VM_MAC" >/dev/null
 isolated_repair=false
 for _ in $(seq 1 50); do
@@ -627,12 +646,15 @@ fi
 
 info "T6: VMのabsent lifecycleが停止途中のcleanupと稼働VM停止を収束させる"
 systemctl stop "$AGENT_UNIT"
-VM2_OWNER="/run/iaas/vm002.vmswitch-owner.json"
 VM2_ABSENT="$RUN_DIR/desired-vm002-absent.json"
 jq '(.vms[] | select(.vm_id == "vm002") | .state) = "absent"' \
   "$DESIRED_SOURCE" >"$VM2_ABSENT"
 
-STALE_CLEANUP_REPORT=$("$BIN" reconcile --desired "$VM2_ABSENT" --apply --json)
+if ! STALE_CLEANUP_REPORT=$("$BIN" reconcile --desired "$VM2_ABSENT" --apply --json); then
+  ng "停止済みvm002のcleanup reconcileがblockされた"
+  echo "$STALE_CLEANUP_REPORT"
+  exit 1
+fi
 if jq -e \
   'any(.changes[]?;
      .vm_id == "vm002" and .resource == "vm_network" and .applied)' \
@@ -645,7 +667,11 @@ else
   echo "$STALE_CLEANUP_REPORT"
 fi
 
-VM2_RELAUNCH_REPORT=$("$BIN" reconcile --desired "$DESIRED_SOURCE" --apply --json)
+if ! VM2_RELAUNCH_REPORT=$("$BIN" reconcile --desired "$DESIRED_SOURCE" --apply --json); then
+  ng "vm002の再作成reconcileがblockされた"
+  echo "$VM2_RELAUNCH_REPORT"
+  exit 1
+fi
 if jq -e \
   'any(.changes[]?;
      .vm_id == "vm002" and .resource == "vm_runtime" and .applied)' \
@@ -658,8 +684,16 @@ else
   echo "$VM2_RELAUNCH_REPORT"
 fi
 
-VM2_STOP_REPORT=$("$BIN" reconcile --desired "$VM2_ABSENT" --apply --json)
-VM2_ABSENT_CLEAN=$("$BIN" reconcile --desired "$VM2_ABSENT" --json)
+if ! VM2_STOP_REPORT=$("$BIN" reconcile --desired "$VM2_ABSENT" --apply --json); then
+  ng "稼働vm002のabsent reconcileがblockされた"
+  echo "$VM2_STOP_REPORT"
+  exit 1
+fi
+if ! VM2_ABSENT_CLEAN=$("$BIN" reconcile --desired "$VM2_ABSENT" --json); then
+  ng "vm002 cleanup後の収束確認がblockされた"
+  echo "$VM2_ABSENT_CLEAN"
+  exit 1
+fi
 if jq -e \
   'any(.changes[]?;
      .vm_id == "vm002" and .resource == "vm_runtime" and .applied)' \

@@ -13,6 +13,9 @@ Restart=always
 RestartSec=2s
 StateDirectory=iaas-poc
 RuntimeDirectory=iaas
+# VM ownership checkpoints outlive the agent process and are consumed by a
+# later reconcile cycle. Keep /run/iaas across explicit stops and restarts.
+RuntimeDirectoryPreserve=yes
 UMask=0077
 
 # observeには他プロセスの/procとホストのnetwork namespaceが必要なため、
