@@ -23,6 +23,8 @@ TEMPLATE_FILE="$WORK_DIR/template.raw"
 PATTERN_FILE="$WORK_DIR/pattern.bin"
 OBSERVED_FILE="$WORK_DIR/observed.bin"
 DESIRED="$WORK_DIR/desired.json"
+ABSENT_RETAIN_DESIRED="$WORK_DIR/desired-absent-retain.json"
+ABSENT_DELETE_DESIRED="$WORK_DIR/desired-absent-delete.json"
 
 cleanup() {
   status=$?
@@ -111,4 +113,33 @@ SECOND_PID=$(systemctl show --property=MainPID --value "$UNIT")
 dd if="$DEVICE" of="$OBSERVED_FILE" bs=4096 count=1 iflag=direct status=none
 cmp "$PATTERN_FILE" "$OBSERVED_FILE"
 
-echo "PASS: desired ublk volume reconcile"
+echo "state=absent, deletion_policy=retainでvolumeを停止"
+jq '.volumes[0].state = "absent" | .volumes[0].deletion_policy = "retain"' \
+  "$DESIRED" >"$ABSENT_RETAIN_DESIRED"
+STOP_REPORT=$("$BIN" reconcile --desired "$ABSENT_RETAIN_DESIRED" --apply --json)
+jq -e '.volume_changes[0].resource == "volume_runtime" and .volume_changes[0].applied == true' \
+  <<<"$STOP_REPORT" >/dev/null
+[[ ! -e "$DEVICE" ]] || { echo "$DEVICE was not stopped" >&2; exit 1; }
+[[ -f "$BACKING_FILE" && -f "$OWNERSHIP_FILE" ]] || {
+  echo "retain policy removed volume data" >&2
+  exit 1
+}
+RETAINED_REPORT=$("$BIN" reconcile --desired "$ABSENT_RETAIN_DESIRED" --json)
+jq -e '.converged == true and (.volume_changes | length == 0)' \
+  <<<"$RETAINED_REPORT" >/dev/null
+
+echo "state=absent, deletion_policy=deleteで所有volumeを削除"
+jq '.volumes[0].state = "absent" | .volumes[0].deletion_policy = "delete"' \
+  "$DESIRED" >"$ABSENT_DELETE_DESIRED"
+DELETE_REPORT=$("$BIN" reconcile --desired "$ABSENT_DELETE_DESIRED" --apply --json)
+jq -e '.volume_changes[0].resource == "volume_backing" and .volume_changes[0].applied == true' \
+  <<<"$DELETE_REPORT" >/dev/null
+[[ ! -e "$BACKING_FILE" && ! -e "$OWNERSHIP_FILE" ]] || {
+  echo "delete policy left volume data or ownership metadata" >&2
+  exit 1
+}
+DELETED_REPORT=$("$BIN" reconcile --desired "$ABSENT_DELETE_DESIRED" --json)
+jq -e '.converged == true and (.volume_changes | length == 0)' \
+  <<<"$DELETED_REPORT" >/dev/null
+
+echo "PASS: desired ublk volume reconcile and lifecycle"
