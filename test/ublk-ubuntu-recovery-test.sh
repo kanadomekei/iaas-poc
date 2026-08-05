@@ -236,11 +236,14 @@ QUIESCED_HEARTBEAT=$(latest_heartbeat)
 echo "device state: QUIESCED, guest heartbeat: $QUIESCED_HEARTBEAT"
 
 echo "reconcile --applyでublk volumeを復旧"
-RECOVER_REPORT=$("$BIN" reconcile --desired "$DESIRED" --apply --json)
-jq -e '.volume_changes[0].applied == true' <<<"$RECOVER_REPORT" >/dev/null
-RECOVERED_REPORT=$("$BIN" reconcile --desired "$DESIRED" --json)
-jq -e '.converged == true and (.volume_changes | length == 0)' \
-  <<<"$RECOVERED_REPORT" >/dev/null
+if ! RECOVER_REPORT=$("$BIN" reconcile --desired "$DESIRED" --apply --json); then
+  jq . <<<"$RECOVER_REPORT" >&2 || echo "$RECOVER_REPORT" >&2
+  exit 1
+fi
+jq -e '.blockers == [] and .volume_changes[0].applied == true' \
+  <<<"$RECOVER_REPORT" >/dev/null
+"$RUBLK" list --number "$DEVICE_ID" | grep -q 'state LIVE'
+systemctl is-active --quiet "$VOLUME_UNIT"
 
 SECOND_PID=$(systemctl show --property=MainPID --value "$VOLUME_UNIT")
 [[ "$SECOND_PID" -gt 0 && "$SECOND_PID" -ne "$FIRST_PID" ]] || {
