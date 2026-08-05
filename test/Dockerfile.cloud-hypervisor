@@ -14,6 +14,7 @@ RUN apt-get update \
         openssh-client \
         qemu-utils \
         sshpass \
+        systemd \
         util-linux \
     && curl -fsSL \
         "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CLOUD_HYPERVISOR_VERSION}/cloud-hypervisor-static" \
@@ -22,4 +23,5 @@ RUN apt-get update \
     && chmod 0755 /usr/local/bin/cloud-hypervisor \
     && rm -rf /var/lib/apt/lists/*
 
-CMD ["sleep", "infinity"]
+STOPSIGNAL SIGRTMIN+3
+CMD ["/usr/lib/systemd/systemd"]

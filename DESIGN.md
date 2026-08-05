@@ -141,7 +141,8 @@ VM ──> tap0 ──[TC ingress: vmswitch]──> br0 ──> eno1 ──> LAN
 ### Cloud Hypervisor の起動
 
 ```bash
-systemd-run --unit=iaas-vm-001 --scope --slice=iaas.slice \
+systemd-run --unit=iaas-vm-001.service --slice=iaas.slice \
+  --service-type=exec --collect \
   cloud-hypervisor \
     --api-socket /run/iaas/vm-001.sock \
     --cpus boot=2 --memory size=4G \
@@ -156,7 +157,9 @@ systemd-run --unit=iaas-vm-001 --scope --slice=iaas.slice \
 
 1. **`--api-socket` を必ず付ける** — 後から REST API で操作できる。
    付けないと制御手段が SIGTERM しかなくなる
-2. **Cloud Hypervisor をエージェントの子プロセスにしない** — `systemd-run --scope` で切り離す。
+2. **Cloud Hypervisor をエージェントの子プロセスにしない** — `systemd-run`のtransient serviceで切り離す。
+   `--scope`は`systemd-run`自身が親となる同期実行なので、この用途には使わない。
+   `--service-type=exec`ならsystemdが親となり、VMMの`execve()`成功後に起動成功が返る。
    副産物として **cgroup によるリソース制限**（CPU weight / memory.max / io.max）が手に入り、
    ノイジーネイバー対策がタダで付く
 
@@ -190,19 +193,19 @@ trait VolumeBackend {
 
 ```
 □ 1台のホストに AlmaLinux 10 を入れる
-□ nix flake で cloud-hypervisor / iproute2 / genisoimage を用意
+☑ nix flake で cloud-hypervisor / iproute2 / cloud-init seed生成ツールを用意
 □ br0 を作って物理 NIC を入れる
 □ Talos の Image Factory から metal の raw イメージを取得
-  （または Ubuntu cloud image で先に試す）
+☑ Ubuntu cloud imageで先に実VMを検証
 □ ベースイメージを /var/lib/iaas/templates/ に置く（XFS 上）
 □ cp --reflink=always でクローン
-□ seed.iso を生成
-□ tap を作って br0 に入れる
-□ vmswitch を attach、VM を登録、SG に 0.0.0.0/0 を allow
-□ systemd-run --scope で cloud-hypervisor を起動
-□ VM から外に ping / 外から VM に ping
-□ vmswitch stats で pass_uplink が増えているのを確認
-□ ★ エージェント（この時点では手動スクリプト）を殺しても VM が生き続けることを確認
+☑ cloud-init seed diskを生成
+☑ tapを作ってテスト用bridgeに入れる
+☑ vmswitchをattachし、VMとSGを登録
+☑ systemd transient serviceでcloud-hypervisorを起動
+☑ VMからhost / hostからVMにping
+☑ vmswitch statsでpass_uplinkが増えていることを確認
+☑ ★ 起動スクリプトが終了してもVMが生き続けることを確認
 ```
 
 **最後の1行が Phase 1 の本当のゴール。** ここが通れば設計原則が実装に落ちている証明になる。
@@ -313,7 +316,7 @@ src/main.rs            ローダ + 制御プレーン（Rust, aya 0.13）
 build.rs               clang -target bpf → llvm-strip -g を cargo から自動実行
 test/netns-test.sh     実機検証ハーネス（要 root、12項目を自動判定）
 test/vxlan-e2e-test.sh 3コンテナで2ホスト + 偽装VTEPを再現（8項目）
-test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF（6項目）
+test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + systemd分離（8項目）
 ```
 
 ### 実装済みの分離
@@ -333,9 +336,10 @@ test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF（6項目）
 - **3コンテナで確認済み**: VXLAN往復、overlay受信/decap、MTU 1450、VNI不一致、
   未登録宛先、登録元と異なるVTEPのdrop
 - **実VMで確認済み**: Cloud Hypervisor v53.0 + Ubuntu Noble、UEFI/cloud-init、virtio-net/TAP、
-  host↔VM通信、SG許可、guest内で追加した偽装IPv4のdrop（6項目）
+  transient serviceへのプロセス分離、起動スクリプト終了後の生存、host↔VM通信、SG許可、
+  guest内で追加した偽装IPv4のdrop（8項目）
 - **未検証**: 物理ホスト2台、暗号学的ホスト認証、物理NICを含むbridge、Talos、
-  複数VM、エージェント停止後のVM生存
+  複数VM、ノードエージェントの状態復元
 
 単一ホスト: `sudo -E env "PATH=$PATH" ./test/netns-test.sh`
 
