@@ -265,16 +265,35 @@ MAX_RECOVERY_MS=0
 
 for cycle in $(seq 1 "$RECOVERY_CYCLES"); do
   echo "recovery cycle $cycle/$RECOVERY_CYCLES: rublk MainPID $CURRENT_PID をSIGKILL"
+  BASELINE_HEARTBEAT=$(latest_heartbeat)
+  QUIESCED_OBSERVED=false
   RECOVERY_STARTED_MS=$(date +%s%3N)
   systemctl kill --kill-whom=main --signal=SIGKILL "$VOLUME_UNIT"
   for _ in $(seq 1 100); do
-    "$RUBLK" list --number "$DEVICE_ID" 2>/dev/null | grep -q 'state QUIESCED' && break
+    if "$RUBLK" list --number "$DEVICE_ID" 2>/dev/null | grep -q 'state QUIESCED'; then
+      QUIESCED_OBSERVED=true
+      break
+    fi
+    if [[ "$RECOVERY_MODE" == agent ]]; then
+      observed_pid=$(systemctl show --property=MainPID --value "$VOLUME_UNIT" 2>/dev/null || true)
+      if [[ "$observed_pid" =~ ^[1-9][0-9]*$ && "$observed_pid" -ne "$CURRENT_PID" ]]; then
+        break
+      fi
+    fi
     sleep 0.1
   done
-  "$RUBLK" list --number "$DEVICE_ID" | grep -q 'state QUIESCED'
+  if [[ "$RECOVERY_MODE" == manual && "$QUIESCED_OBSERVED" != true ]]; then
+    echo "device did not remain QUIESCED for manual recovery" >&2
+    "$RUBLK" list --number "$DEVICE_ID" >&2 || true
+    exit 1
+  fi
   systemctl is-active --quiet "$VM_UNIT"
-  QUIESCED_HEARTBEAT=$(latest_heartbeat)
-  echo "device state: QUIESCED, guest heartbeat: $QUIESCED_HEARTBEAT"
+  if [[ "$QUIESCED_OBSERVED" == true ]]; then
+    BASELINE_HEARTBEAT=$(latest_heartbeat)
+    echo "device state observed: QUIESCED, guest heartbeat: $BASELINE_HEARTBEAT"
+  else
+    echo "agent recovered before QUIESCED poll, pre-failure heartbeat: $BASELINE_HEARTBEAT"
+  fi
 
   if [[ "$RECOVERY_MODE" == manual ]]; then
     echo "reconcile --applyでublk volumeを復旧"
@@ -305,7 +324,7 @@ for cycle in $(seq 1 "$RECOVERY_CYCLES"); do
     sleep 0.1
   done
   [[ "$NEXT_PID" -gt 0 ]] || {
-    echo "reconcile recovery has no new rublk MainPID" >&2
+    echo "$RECOVERY_MODE recovery has no new rublk MainPID" >&2
     [[ "$RECOVERY_MODE" == agent ]] \
       && journalctl -u "$AGENT_UNIT" --no-pager -n 20 >&2 || true
     exit 1
@@ -314,7 +333,7 @@ for cycle in $(seq 1 "$RECOVERY_CYCLES"); do
   recovered=false
   for _ in $(seq 1 "$RECOVERY_TIMEOUT_SECONDS"); do
     AFTER_HEARTBEAT=$(latest_heartbeat)
-    if [[ "$AFTER_HEARTBEAT" -gt "$QUIESCED_HEARTBEAT" ]]; then
+    if [[ "$AFTER_HEARTBEAT" -gt "$BASELINE_HEARTBEAT" ]]; then
       recovered=true
       break
     fi
@@ -337,7 +356,7 @@ for cycle in $(seq 1 "$RECOVERY_CYCLES"); do
     MAX_RECOVERY_MS=$RECOVERY_MS
   fi
   echo "cycle $cycle: device LIVE, rublk MainPID $CURRENT_PID -> $NEXT_PID"
-  echo "cycle $cycle: guest heartbeat $QUIESCED_HEARTBEAT -> $AFTER_HEARTBEAT, recovery ${RECOVERY_MS}ms"
+  echo "cycle $cycle: guest heartbeat $BASELINE_HEARTBEAT -> $AFTER_HEARTBEAT, recovery ${RECOVERY_MS}ms"
   CURRENT_PID=$NEXT_PID
 done
 
