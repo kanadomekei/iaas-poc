@@ -23,7 +23,9 @@ mod model;
 mod volume;
 
 use cli::{Cli, Cmd};
-use command::{checked as run_checked, stdout as command_stdout, systemd_properties};
+use command::{
+    checked as run_checked, collect_systemd_unit, stdout as command_stdout, systemd_properties,
+};
 use model::*;
 
 use anyhow::{anyhow, Context, Result};
@@ -35,6 +37,8 @@ use aya::{EbpfLoader, Pod};
 use clap::Parser;
 
 const PIN_PATH: &str = "/sys/fs/bpf/vmswitch";
+const VM_OWNERSHIP_SCHEMA_VERSION: u32 = 1;
+const VM_OWNERSHIP_MANAGER: &str = "vmswitch";
 // NOTE: include_bytes! はアライメント 1 の static を作るため、object クレートの
 // ELF パースが "error parsing ELF data" で失敗する。aya の aligned 版を使うこと。
 const BPF_OBJ: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/vmswitch.bpf.o"));
@@ -200,6 +204,183 @@ fn process_args(pid: u32) -> Result<Vec<String>> {
         .collect())
 }
 
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct VmOwnershipMetadata {
+    schema_version: u32,
+    managed_by: String,
+    vm_id: String,
+    unit: String,
+    tap: String,
+    tap_ifindex: u32,
+    dataplane_vm_id: u32,
+    tenant_id: u32,
+    ipv4: Ipv4Addr,
+    mac: String,
+    api_socket: PathBuf,
+}
+
+impl VmOwnershipMetadata {
+    fn new(vm: &DesiredVm, tap_ifindex: u32) -> Self {
+        Self {
+            schema_version: VM_OWNERSHIP_SCHEMA_VERSION,
+            managed_by: VM_OWNERSHIP_MANAGER.to_owned(),
+            vm_id: vm.vm_id.clone(),
+            unit: vm_unit(vm),
+            tap: vm.tap.clone(),
+            tap_ifindex,
+            dataplane_vm_id: vm.dataplane_vm_id,
+            tenant_id: vm.tenant_id,
+            ipv4: vm.ipv4,
+            mac: vm.mac.clone(),
+            api_socket: vm_api_socket(vm),
+        }
+    }
+
+    fn validate_for(&self, vm: &DesiredVm) -> Result<()> {
+        if self.schema_version != VM_OWNERSHIP_SCHEMA_VERSION {
+            return Err(anyhow!(
+                "unsupported VM ownership schema_version {}",
+                self.schema_version
+            ));
+        }
+        if self.managed_by != VM_OWNERSHIP_MANAGER {
+            return Err(anyhow!(
+                "VM ownership metadata is not managed by {VM_OWNERSHIP_MANAGER}"
+            ));
+        }
+        if self.vm_id != vm.vm_id
+            || self.unit != vm_unit(vm)
+            || self.tap != vm.tap
+            || self.dataplane_vm_id != vm.dataplane_vm_id
+            || self.tenant_id != vm.tenant_id
+            || self.ipv4 != vm.ipv4
+            || parse_mac(&self.mac)? != parse_mac(&vm.mac)?
+            || self.api_socket != vm_api_socket(vm)
+        {
+            return Err(anyhow!(
+                "VM ownership metadata does not match desired identity for {}",
+                vm.vm_id
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn vm_unit(vm: &DesiredVm) -> String {
+    format!("iaas-vm-{}.service", vm.vm_id)
+}
+
+fn vm_api_socket(vm: &DesiredVm) -> PathBuf {
+    PathBuf::from("/run/iaas").join(format!("{}.sock", vm.vm_id))
+}
+
+fn vm_ownership_path(vm: &DesiredVm) -> PathBuf {
+    PathBuf::from("/run/iaas").join(format!("{}.vmswitch-owner.json", vm.vm_id))
+}
+
+fn read_vm_ownership(vm: &DesiredVm) -> Result<Option<VmOwnershipMetadata>> {
+    let path = vm_ownership_path(vm);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read VM ownership metadata {}", path.display()))
+        }
+    };
+    let metadata: VmOwnershipMetadata = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse VM ownership metadata {}", path.display()))?;
+    metadata
+        .validate_for(vm)
+        .with_context(|| format!("validate VM ownership metadata {}", path.display()))?;
+    Ok(Some(metadata))
+}
+
+fn write_vm_ownership(vm: &DesiredVm, tap_ifindex: u32) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = vm_ownership_path(vm);
+    if std::fs::symlink_metadata(&path).is_ok() {
+        return Err(anyhow!(
+            "refusing to replace existing VM ownership metadata: {}",
+            path.display()
+        ));
+    }
+    let parent = path.parent().expect("VM ownership path has a parent");
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("create VM runtime directory {}", parent.display()))?;
+    let metadata = VmOwnershipMetadata::new(vm, tap_ifindex);
+    let mut temporary = None;
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!(
+            ".{}.owner.{}.{}",
+            vm.vm_id,
+            std::process::id(),
+            attempt
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let write_result = (|| -> Result<()> {
+                    serde_json::to_writer_pretty(&mut file, &metadata)?;
+                    file.write_all(b"\n")?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(error) = write_result {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error).context("write temporary VM ownership metadata");
+                }
+                temporary = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("create temporary VM ownership metadata"),
+        }
+    }
+    let temporary = temporary.ok_or_else(|| anyhow!("could not reserve VM ownership metadata"))?;
+    let mut published = false;
+    let result = (|| -> Result<()> {
+        std::fs::hard_link(&temporary, &path)
+            .with_context(|| format!("publish VM ownership metadata {}", path.display()))?;
+        published = true;
+        std::fs::File::open(parent)?.sync_all()?;
+        std::fs::remove_file(&temporary)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        if published {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
+        }
+    }
+    result
+}
+
+fn remove_vm_ownership(vm: &DesiredVm) -> Result<()> {
+    let path = vm_ownership_path(vm);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            std::fs::File::open(path.parent().expect("VM ownership path has a parent"))?
+                .sync_all()?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("remove VM ownership metadata {}", path.display()))
+        }
+    }
+}
+
 fn ping_cloud_hypervisor(socket_path: &str) -> bool {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
@@ -330,6 +511,8 @@ fn observe_vms() -> Result<Vec<ObservedVm>> {
             "--property=ActiveState",
             "--property=SubState",
             "--property=MainPID",
+            "--property=Description",
+            "--property=Slice",
         ]);
         let properties = match command_stdout(show, &format!("systemctl show {unit}")) {
             Ok(output) => systemd_properties(&output),
@@ -344,6 +527,8 @@ fn observe_vms() -> Result<Vec<ObservedVm>> {
             .get("MainPID")
             .and_then(|value| value.parse().ok())
             .unwrap_or(0);
+        let description = properties.get("Description").cloned().unwrap_or_default();
+        let slice = properties.get("Slice").cloned().unwrap_or_default();
         let args = if main_pid > 0 {
             process_args(main_pid).unwrap_or_default()
         } else {
@@ -401,6 +586,8 @@ fn observe_vms() -> Result<Vec<ObservedVm>> {
             active_state,
             sub_state,
             main_pid,
+            description,
+            slice,
             api_socket,
             api_responding,
             taps,
@@ -556,7 +743,7 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
             }
             for disk in &launch.disks {
                 validate_launch_path(&vm.vm_id, "disk", &disk.path)?;
-                if absent_volume_devices.contains(&disk.path) {
+                if vm.is_present() && absent_volume_devices.contains(&disk.path) {
                     return Err(anyhow!(
                         "VM {} launch disk references a volume whose desired state is absent: {}",
                         vm.vm_id,
@@ -666,7 +853,7 @@ fn validate_all_launch_prerequisites(desired: &DesiredState) -> Result<()> {
         .filter(|volume| volume.is_present())
         .map(volume::device_path)
         .collect();
-    for vm in &desired.vms {
+    for vm in desired.vms.iter().filter(|vm| vm.is_present()) {
         validate_launch_prerequisites_allowing(vm, &allowed_missing_disks)?;
     }
     Ok(())
@@ -786,12 +973,19 @@ fn launch_vm(vm: &DesiredVm) -> Result<()> {
             vm.vm_id
         ));
     }
+    if std::fs::symlink_metadata(vm_ownership_path(vm)).is_ok() {
+        return Err(anyhow!(
+            "VM {} has stale ownership metadata; refusing to launch over incomplete lifecycle state",
+            vm.vm_id
+        ));
+    }
 
     let mut create = Command::new("ip");
     create.args(["tuntap", "add", "dev", &vm.tap, "mode", "tap"]);
     run_checked(create, &format!("create TAP {}", vm.tap))?;
 
     let mut registered_ifindex = None;
+    let mut ownership_written = false;
     let result = (|| -> Result<()> {
         let mut master = Command::new("ip");
         master.args(["link", "set", &vm.tap, "master", &launch.bridge]);
@@ -809,11 +1003,13 @@ fn launch_vm(vm: &DesiredVm) -> Result<()> {
 
         let api_directory = PathBuf::from("/run/iaas");
         std::fs::create_dir_all(&api_directory).context("create /run/iaas")?;
-        let api_socket = api_directory.join(format!("{}.sock", vm.vm_id));
+        let api_socket = vm_api_socket(vm);
         if api_socket.exists() {
             std::fs::remove_file(&api_socket)
                 .with_context(|| format!("remove stale API socket {}", api_socket.display()))?;
         }
+        write_vm_ownership(vm, ifindex)?;
+        ownership_written = true;
 
         let mut start = Command::new("systemd-run");
         start
@@ -856,6 +1052,14 @@ fn launch_vm(vm: &DesiredVm) -> Result<()> {
     })();
 
     if result.is_err() {
+        if ownership_written {
+            if let Err(error) = remove_vm_ownership(vm) {
+                log::warn!(
+                    "failed to roll back VM {} ownership metadata: {error:#}",
+                    vm.vm_id
+                );
+            }
+        }
         if let Some(ifindex) = registered_ifindex {
             if let Err(error) = remove_vm_sg(vm.dataplane_vm_id, &vm.egress_allow) {
                 log::warn!("failed to roll back VM {} SG state: {error:#}", vm.vm_id);
@@ -876,6 +1080,236 @@ fn bpf_registration_matches(desired: &DesiredVm, actual: &ObservedBpfVm) -> Resu
         && actual.tenant_id == desired.tenant_id
         && actual.ipv4 == desired.ipv4
         && parse_mac(&actual.mac)? == parse_mac(&desired.mac)?)
+}
+
+fn validate_owned_vm_runtime(
+    expected: &DesiredVm,
+    actual: &ObservedVm,
+    ownership: &VmOwnershipMetadata,
+) -> Result<()> {
+    if actual.unit != ownership.unit
+        || actual.description != format!("IaaS VM {}", expected.vm_id)
+        || actual.slice != "iaas.slice"
+    {
+        return Err(anyhow!(
+            "VM {} systemd unit does not match vmswitch ownership",
+            expected.vm_id
+        ));
+    }
+    if actual.main_pid == 0 && actual.active_state != "active" {
+        return Ok(());
+    }
+    if actual.active_state != "active" || actual.sub_state != "running" || actual.main_pid == 0 {
+        return Err(anyhow!(
+            "VM {} runtime state is {}/{} pid={}",
+            expected.vm_id,
+            actual.active_state,
+            actual.sub_state,
+            actual.main_pid
+        ));
+    }
+    if actual.api_socket.as_deref() != Some(ownership.api_socket.to_string_lossy().as_ref()) {
+        return Err(anyhow!(
+            "VM {} process does not use its owned API socket",
+            expected.vm_id
+        ));
+    }
+    let tap = actual
+        .taps
+        .iter()
+        .find(|tap| tap.name == ownership.tap)
+        .ok_or_else(|| {
+            anyhow!(
+                "VM {} process does not use its owned TAP {}",
+                expected.vm_id,
+                ownership.tap
+            )
+        })?;
+    if tap.ifindex != Some(ownership.tap_ifindex) {
+        return Err(anyhow!(
+            "VM {} TAP ifindex does not match ownership metadata",
+            expected.vm_id
+        ));
+    }
+    let registered = tap
+        .bpf_vm
+        .as_ref()
+        .ok_or_else(|| anyhow!("VM {} TAP has no eBPF ownership identity", expected.vm_id))?;
+    if !bpf_registration_matches(expected, registered)? {
+        return Err(anyhow!(
+            "VM {} TAP eBPF identity does not match desired state",
+            expected.vm_id
+        ));
+    }
+    Ok(())
+}
+
+fn cleanup_owned_vm(
+    expected: &DesiredVm,
+    ownership: &VmOwnershipMetadata,
+    observed_sg: &ObservedSgPolicies,
+) -> Result<()> {
+    let tap_path = PathBuf::from("/sys/class/net").join(&expected.tap);
+    let tap_exists = tap_path.exists();
+    if tap_exists {
+        let ifindex: u32 = std::fs::read_to_string(tap_path.join("ifindex"))
+            .with_context(|| format!("read ifindex for owned TAP {}", expected.tap))?
+            .trim()
+            .parse()
+            .with_context(|| format!("parse ifindex for owned TAP {}", expected.tap))?;
+        if ifindex != ownership.tap_ifindex {
+            return Err(anyhow!(
+                "refusing to delete TAP {} with unexpected ifindex {} (owned {})",
+                expected.tap,
+                ifindex,
+                ownership.tap_ifindex
+            ));
+        }
+    }
+
+    let vm_by_ifindex: BpfHashMap<_, u32, VmMeta> = open_pinned("vm_by_ifindex")?;
+    match vm_by_ifindex.get(&ownership.tap_ifindex, 0) {
+        Ok(actual) => {
+            let actual = observed_bpf_vm(actual);
+            if !bpf_registration_matches(expected, &actual)? {
+                return Err(anyhow!(
+                    "refusing to remove eBPF entry at ifindex {} with a different VM identity",
+                    ownership.tap_ifindex
+                ));
+            }
+        }
+        Err(_) if tap_exists => {
+            return Err(anyhow!(
+                "refusing to delete TAP {} without its owned eBPF identity",
+                expected.tap
+            ));
+        }
+        Err(_) => {}
+    }
+    drop(vm_by_ifindex);
+
+    let rules = observed_sg
+        .get(&expected.dataplane_vm_id)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .collect::<Vec<_>>();
+    apply_sg_diff(expected.dataplane_vm_id, &[], &rules)?;
+    unregister_vm(ownership.tap_ifindex, expected.ipv4)?;
+    if tap_exists {
+        delete_tap(&expected.tap)?;
+    }
+
+    let api_socket = vm_api_socket(expected);
+    match std::fs::symlink_metadata(&api_socket) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            std::fs::remove_file(&api_socket)
+                .with_context(|| format!("remove VM API socket {}", api_socket.display()))?;
+        }
+        Ok(_) => {
+            return Err(anyhow!(
+                "refusing to remove non-socket VM API path {}",
+                api_socket.display()
+            ))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("stat VM API socket {}", api_socket.display()))
+        }
+    }
+    remove_vm_ownership(expected)?;
+    Ok(())
+}
+
+fn reconcile_absent_vm(
+    expected: &DesiredVm,
+    actual: Option<&ObservedVm>,
+    observed_sg: &ObservedSgPolicies,
+    apply: bool,
+    changes: &mut Vec<ReconcileChange>,
+    blockers: &mut Vec<String>,
+) -> bool {
+    let ownership = match read_vm_ownership(expected) {
+        Ok(ownership) => ownership,
+        Err(error) => {
+            blockers.push(format!(
+                "VM {} has invalid ownership metadata: {error:#}",
+                expected.vm_id
+            ));
+            return false;
+        }
+    };
+
+    if let Some(actual) = actual {
+        let Some(ownership) = ownership.as_ref() else {
+            blockers.push(format!(
+                "VM {} runtime cannot be stopped without vmswitch ownership metadata",
+                expected.vm_id
+            ));
+            return false;
+        };
+        if let Err(error) = validate_owned_vm_runtime(expected, actual, ownership) {
+            blockers.push(format!(
+                "VM {} runtime ownership could not be verified: {error:#}",
+                expected.vm_id
+            ));
+            return false;
+        }
+        let mut applied = false;
+        if apply {
+            let result = (|| -> Result<()> {
+                collect_systemd_unit(&ownership.unit)?;
+                cleanup_owned_vm(expected, ownership, observed_sg)
+            })();
+            match result {
+                Ok(()) => applied = true,
+                Err(error) => {
+                    blockers.push(format!("failed to remove VM {}: {error:#}", expected.vm_id))
+                }
+            }
+        }
+        changes.push(ReconcileChange {
+            vm_id: expected.vm_id.clone(),
+            resource: "vm_runtime",
+            tap: expected.tap.clone(),
+            reason: "desired VM state is absent; stop runtime and remove owned network resources"
+                .to_owned(),
+            applied,
+        });
+        return applied;
+    }
+
+    if let Some(ownership) = ownership.as_ref() {
+        let mut applied = false;
+        if apply {
+            match cleanup_owned_vm(expected, ownership, observed_sg) {
+                Ok(()) => applied = true,
+                Err(error) => blockers.push(format!(
+                    "failed to finish cleanup for VM {}: {error:#}",
+                    expected.vm_id
+                )),
+            }
+        }
+        changes.push(ReconcileChange {
+            vm_id: expected.vm_id.clone(),
+            resource: "vm_network",
+            tap: expected.tap.clone(),
+            reason: "VM runtime is absent but owned cleanup metadata remains".to_owned(),
+            applied,
+        });
+        return applied;
+    }
+
+    if PathBuf::from("/sys/class/net").join(&expected.tap).exists()
+        || std::fs::symlink_metadata(vm_api_socket(expected)).is_ok()
+    {
+        blockers.push(format!(
+            "VM {} runtime is absent but unowned TAP or API resources remain",
+            expected.vm_id
+        ));
+    }
+    false
 }
 
 fn reconcile(
@@ -900,7 +1334,19 @@ fn reconcile(
     }
 
     for expected in &desired.vms {
-        let Some(actual) = observed.iter().find(|vm| vm.vm_id == expected.vm_id) else {
+        let actual = observed.iter().find(|vm| vm.vm_id == expected.vm_id);
+        if !expected.is_present() {
+            awaiting_observation |= reconcile_absent_vm(
+                expected,
+                actual,
+                observed_sg,
+                apply,
+                &mut changes,
+                &mut blockers,
+            );
+            continue;
+        }
+        let Some(actual) = actual else {
             if expected.launch.is_some() {
                 let mut applied = false;
                 if apply {
@@ -928,6 +1374,13 @@ fn reconcile(
             }
             continue;
         };
+        if let Err(error) = read_vm_ownership(expected) {
+            blockers.push(format!(
+                "VM {} has invalid ownership metadata: {error:#}",
+                expected.vm_id
+            ));
+            continue;
+        }
         let blocker_count = blockers.len();
         if actual.active_state != "active" || actual.sub_state != "running" {
             blockers.push(format!(
@@ -1565,6 +2018,7 @@ mod tests {
                 tap: "tap-vm001".to_owned(),
                 egress_allow: Vec::new(),
                 launch: None,
+                state: DesiredVmState::Present,
             }],
         }
     }
@@ -1590,6 +2044,8 @@ mod tests {
             active_state: "active".to_owned(),
             sub_state: "running".to_owned(),
             main_pid: 42,
+            description: "IaaS VM vm001".to_owned(),
+            slice: "iaas.slice".to_owned(),
             api_socket: Some("/run/iaas/vm001.sock".to_owned()),
             api_responding: true,
             taps: vec![ObservedTap {
@@ -1621,6 +2077,56 @@ mod tests {
         assert!(report.converged);
         assert!(report.changes.is_empty());
         assert!(report.blockers.is_empty());
+    }
+
+    #[test]
+    fn vm_ownership_metadata_validates_desired_identity() {
+        let desired = &desired_fixture().vms[0];
+        let mut ownership = VmOwnershipMetadata::new(desired, 4);
+        ownership.validate_for(desired).unwrap();
+        ownership.tap = "another-tap".to_owned();
+        assert!(ownership.validate_for(desired).is_err());
+    }
+
+    #[test]
+    fn owned_vm_runtime_requires_expected_systemd_slice() {
+        let desired = &desired_fixture().vms[0];
+        let ownership = VmOwnershipMetadata::new(desired, 4);
+        let mut observed = observed_fixture(7).remove(0);
+        validate_owned_vm_runtime(desired, &observed, &ownership).unwrap();
+        observed.slice = "system.slice".to_owned();
+        assert!(validate_owned_vm_runtime(desired, &observed, &ownership).is_err());
+    }
+
+    #[test]
+    fn absent_vm_without_runtime_or_owned_resources_converges() {
+        let mut desired = desired_fixture();
+        desired.vms[0].vm_id = format!("absent-unit-test-{}", std::process::id());
+        desired.vms[0].tap = format!("tap-abs-{}", std::process::id() % 10000);
+        desired.vms[0].state = DesiredVmState::Absent;
+        let report = reconcile(&desired, &[], &ObservedSgPolicies::new(), false);
+        assert!(report.converged);
+        assert!(report.changes.is_empty());
+        assert!(report.blockers.is_empty());
+    }
+
+    #[test]
+    fn absent_running_vm_without_ownership_is_blocked() {
+        let suffix = std::process::id() % 10000;
+        let mut desired = desired_fixture();
+        desired.vms[0].vm_id = format!("unowned-absent-{suffix}");
+        desired.vms[0].tap = format!("tap-uno-{suffix}");
+        desired.vms[0].state = DesiredVmState::Absent;
+        let mut observed = observed_fixture(7).remove(0);
+        observed.vm_id = desired.vms[0].vm_id.clone();
+        observed.unit = vm_unit(&desired.vms[0]);
+        observed.description = format!("IaaS VM {}", desired.vms[0].vm_id);
+        observed.api_socket = Some(vm_api_socket(&desired.vms[0]).display().to_string());
+        observed.taps[0].name = desired.vms[0].tap.clone();
+        let report = reconcile(&desired, &[observed], &ObservedSgPolicies::new(), false);
+        assert!(!report.converged);
+        assert!(report.changes.is_empty());
+        assert!(report.blockers[0].contains("without vmswitch ownership"));
     }
 
     #[test]
@@ -1707,6 +2213,7 @@ mod tests {
                 tap: "tap-vm002".to_owned(),
                 egress_allow: Vec::new(),
                 launch: None,
+                state: DesiredVmState::Present,
             },
         );
 
@@ -1779,6 +2286,7 @@ mod tests {
             tap: "tap-vm002".to_owned(),
             egress_allow: Vec::new(),
             launch: None,
+            state: DesiredVmState::Present,
         });
         assert!(validate_desired_state(&desired).is_err());
     }
@@ -1893,6 +2401,7 @@ mod tests {
                     cpus: 1,
                     memory_mib: 128,
                 }),
+                state: DesiredVmState::Present,
             }],
         };
 
@@ -1912,6 +2421,7 @@ mod tests {
             tap: "tap-vm002".to_owned(),
             egress_allow: Vec::new(),
             launch: None,
+            state: DesiredVmState::Present,
         });
         assert!(validate_desired_state(&desired).is_err());
 
