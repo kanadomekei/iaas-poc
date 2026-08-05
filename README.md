@@ -20,6 +20,7 @@ iaas-poc/
 ├── test/cloud-hypervisor-tap-test.sh           # 実VM + TAP 統合テスト
 ├── test/cloud-hypervisor-tap-container-test.sh # 上記を特権コンテナ内で実行
 ├── test/ublk-cloud-hypervisor-test.sh           # desired ublk volume + VMM disk統合テスト
+├── test/ublk-ubuntu-boot-test.sh                # desired ublk root disk + Ubuntu boot統合テスト
 ├── test/Dockerfile.vxlan-e2e
 └── test/Dockerfile.cloud-hypervisor
 ```
@@ -90,11 +91,12 @@ sudo ./target/release/vmswitch agent \
 - `nix develop` による再現可能なビルド環境 (clang 18.1.8 / libbpf 1.7.0 / cargo 1.97 / bpftool 7.7.0)
 - eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 5 マップ / 535 命令スロット)
 - BTF の生成確認 (`.maps` DATASEC に pinning 付き 5 マップ、`struct vm_meta` 24 バイト、`struct remote_meta` 8 バイト)
-- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 27 件
+- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 28 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
 - Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **24項目すべて通過**
 - desired volumeのmissing起動・QUIESCED復旧と、ublk diskを接続したCloud HypervisorのRunning・データ保持を確認
+- logical sector 512のdesired ublk volumeをroot diskとしてUbuntu Nobleを起動し、cloud-init完了を確認
 - IPv4/ARPアンチスプーフィング、ローカル/リモートのテナント分離、SG、VXLAN往復、MTU 1450、誤VNI、未登録宛先、偽装VTEPをカウンタで確認
 - systemd transient serviceとして2台の実VMを起動し、agentによるmissing VMのTAP・eBPF・SG・systemd起動、稼働VMのSG追加・削除、TC `from_vm`欠落の観測・再attach、状態復元、同一tenant間のlocal redirect、systemd再起動、1台停止中も別VMのtenant driftを修復できる障害分離、SSH、host↔VM通信、guest内からのIP偽装dropを確認
 
