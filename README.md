@@ -149,12 +149,17 @@ userspace server障害後の`QUIESCED`なら`rublk recover`を`Type=forking`の�
       "device_id": 0,
       "rublk": "/home/kanadome/.cargo/bin/rublk",
       "backing_file": "/var/lib/iaas-poc/volumes/vm002.raw",
+      "logical_block_size": 512,
       "buffered_io": false
     }
   ],
   "vms": []
 }
 ```
+
+`logical_block_size`は省略可能で、指定時は`512`、`1024`、`2048`、`4096`のいずれかにする。
+既存のクラウドイメージは一般に512-byte sector前提なので、ublkからOS diskとして公開する場合は
+`512`を指定する。省略時はrublkの既定値を使う。
 
 VMの`launch.disks[].path`には通常ファイルだけでなく`/dev/ublkb0`のようなブロックデバイスも
 指定できる。volumeを起動・復旧した周期ではVM操作を次の観測周期へ送り、古い観測結果との競合を

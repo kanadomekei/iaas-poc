@@ -120,6 +120,7 @@ cat >"$DESIRED" <<EOF
       "device_id": $DEVICE_ID,
       "rublk": "$RUBLK",
       "backing_file": "$BACKING_FILE",
+      "logical_block_size": 512,
       "buffered_io": false
     }
   ],
