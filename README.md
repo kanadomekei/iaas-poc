@@ -89,12 +89,12 @@ sudo ./target/release/vmswitch agent \
 - `nix develop` による再現可能なビルド環境 (clang 18.1.8 / libbpf 1.7.0 / cargo 1.97 / bpftool 7.7.0)
 - eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 5 マップ / 535 命令スロット)
 - BTF の生成確認 (`.maps` DATASEC に pinning 付き 5 マップ、`struct vm_meta` 24 バイト、`struct remote_meta` 8 バイト)
-- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 15 件
+- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 17 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
 - Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **20項目すべて通過**
 - IPv4/ARPアンチスプーフィング、ローカル/リモートのテナント分離、SG、VXLAN往復、MTU 1450、誤VNI、未登録宛先、偽装VTEPをカウンタで確認
-- systemd transient serviceとして2台の実VMを起動し、状態復元、同一tenant間のlocal redirect、稼働中agentのatomic再導入、systemd再起動、壊れた期待状態を跨ぐ生存、1台停止中も別VMのtenant driftを修復できる障害分離、SSH、host↔VM通信、SG許可、guest内からのIP偽装dropを確認
+- systemd transient serviceとして2台の実VMを起動し、agentによるmissing VMのTAP・eBPF・SG・systemd起動、状態復元、同一tenant間のlocal redirect、systemd再起動、1台停止中も別VMのtenant driftを修復できる障害分離、SSH、host↔VM通信、guest内からのIP偽装dropを確認
 
 ### 未検証
 
@@ -129,6 +129,37 @@ Cloud Hypervisorの`execve()`成功後にだけ起動成功を返す。
 reconcileは勝手に作成・削除せずblocking driftとして報告する。現在自動修復するのは、
 既存TAPに対する`vm_by_ifindex`と`ifindex_by_ip`の登録だけである。複数VMでマップやL2 identityが
 衝突しないよう、VM ID、dataplane ID、TAP、IPv4、MACは期待状態の検証時に一意性を強制する。
+
+既存のfirmware・disk・bridgeからmissing VMを起動する場合は、そのVMに`launch`を明示する:
+
+```json
+{
+  "vm_id": "vm002",
+  "dataplane_vm_id": 2,
+  "tenant_id": 7,
+  "ipv4": "172.30.0.12",
+  "mac": "52:54:00:00:00:12",
+  "tap": "tap-vm002",
+  "egress_allow": ["172.30.0.1/32"],
+  "launch": {
+    "cloud_hypervisor": "/usr/local/bin/cloud-hypervisor",
+    "firmware": "/var/lib/iaas-poc/CLOUDHV.fd",
+    "disks": [
+      { "path": "/var/lib/iaas-poc/vm002.raw" },
+      { "path": "/var/lib/iaas-poc/vm002-seed.img", "readonly": true }
+    ],
+    "bridge": "br-iaas",
+    "cpus": 2,
+    "memory_mib": 1024
+  }
+}
+```
+
+`write-desired`は起動前提となる実行ファイル・firmware・disk・bridgeの存在も確認する。agentは
+missing unitに対しTAP作成、bridge接続、eBPF attach/VM・SG登録、transient service起動を行う。
+途中失敗時は追加したBPF/SG状態とTAPをロールバックする。既存TAPは所有権を判断できないため
+自動再利用せずblocking driftにする。現在この自動起動はbridge modeのみを対象とし、disk作成、
+VM削除、VXLAN設定の自動化は含まない。
 
 `write-desired`は入力をデシリアライズして検証してから、一時ファイルの`fsync`、`rename`、
 親ディレクトリの`fsync`という順で更新する。`agent`は各周期でファイルを開き直すため、

@@ -265,6 +265,11 @@ RBDとの照合はストレージ実装時に追加する。これがあれば�
 既存TAPのeBPF登録だけを安全な収束対象として自動修復する。VM ID、dataplane ID、TAP、IPv4、
 MACの重複は期待状態の検証時に拒否し、複数VM間のmap keyとL2 identityの衝突を防ぐ。
 
+VMがmissingで`launch`が明示されている場合だけ、既存firmware/disk/bridgeを前提に、TAP作成、
+bridge接続、eBPF attach、VM・SG登録、transient service起動を順に適用する。起動前の失敗では
+追加したmap/SG状態とTAPをロールバックする。既存TAPの再利用、disk作成、VM削除は所有権や
+データ損失の判断が必要なため自動化しない。現時点の動的attachはbridge mode限定である。
+
 `vmswitch agent --desired /run/iaas/desired.json`はこの観測・修復を一定間隔で繰り返す。
 期待状態は周期ごとに読み直し、個々の周期が失敗してもプロセスを終了しないレベルトリガ型である。
 上位制御プレーンは`vmswitch write-desired`を使い、JSON検証後に同一filesystem上で`fsync`と
@@ -313,7 +318,7 @@ struct VmMeta {
 |---|---|---|---|
 | **1** | **VM 1台 + ping** | CH + TAP + br0 + vmswitch + 手動スクリプト | **完了** |
 | **2** | Talos VM が立ち上がって k8s になる | seed.iso で machine config 注入 | +1週 |
-| **3** | Rust ノードエージェント化、複数 VM、reflink → RBD | agent・複数VMは完了、RBDは未着手 | +2〜3週 |
+| **3** | Rust ノードエージェント化、複数 VM、reflink → RBD | agent・複数VM・既存diskからの起動は完了、RBDは未着手 | +2〜3週 |
 | **4** | 制御プレーン（CAPI インフラプロバイダ） | Go + controller-runtime | +2〜4週 |
 | **5** | 深掘り：ルーテッドネットワーク、フェンシング、スケジューラ | eBPF、Redfish、sched_ext | 好きなだけ |
 
@@ -359,7 +364,8 @@ test/cloud-hypervisor-tap-test.sh 2台の実Ubuntu VM + eBPF + systemd agent（2
 - **2台の実VMで確認済み**: Cloud Hypervisor v53.0 + Ubuntu Noble、UEFI/cloud-init、virtio-net/TAP、
   transient serviceへのプロセス分離、起動スクリプト終了後の生存、systemd・`/proc`・API ping・
   TAP・eBPF mapからの状態復元、稼働中agentのatomic再導入、systemd再起動、
-  壊れた期待状態を跨ぐ生存、復旧後のtenant drift自動修復、atomicな期待状態更新、
+  missing VMのTAP・eBPF・SG・systemd起動、壊れた期待状態を跨ぐ生存、
+  復旧後のtenant drift自動修復、atomicな期待状態更新、
   同一tenantのVM間local redirect、1台停止中も別VMを修復できる障害分離、host↔VM通信、
   SG許可、guest内で追加した偽装IPv4のdrop（20項目）
 - **未検証**: 物理ホスト2台、暗号学的ホスト認証、物理NICを含むbridge、Talos、
