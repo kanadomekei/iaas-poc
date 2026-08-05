@@ -3,9 +3,14 @@
 use crate::command::{checked, collect_systemd_unit, systemd_properties};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const OWNERSHIP_SCHEMA_VERSION: u32 = 1;
+const OWNERSHIP_MANAGER: &str = "vmswitch";
+const OWNERSHIP_RESOURCE_TYPE: &str = "volume";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +69,99 @@ impl DesiredVolume {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct OwnershipMetadata {
+    schema_version: u32,
+    resource_type: String,
+    managed_by: String,
+    volume_id: String,
+    backing_file: PathBuf,
+    source_template: PathBuf,
+    created_at_unix_secs: u64,
+}
+
+impl OwnershipMetadata {
+    fn new(volume: &DesiredVolume, source_template: &Path) -> Result<Self> {
+        let created_at_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before UNIX epoch")?
+            .as_secs();
+        Ok(Self {
+            schema_version: OWNERSHIP_SCHEMA_VERSION,
+            resource_type: OWNERSHIP_RESOURCE_TYPE.to_owned(),
+            managed_by: OWNERSHIP_MANAGER.to_owned(),
+            volume_id: volume.volume_id.clone(),
+            backing_file: volume.backing_file.clone(),
+            source_template: source_template.to_path_buf(),
+            created_at_unix_secs,
+        })
+    }
+
+    fn validate_for(&self, volume: &DesiredVolume) -> Result<()> {
+        if self.schema_version != OWNERSHIP_SCHEMA_VERSION {
+            return Err(anyhow!(
+                "unsupported ownership metadata schema_version {}",
+                self.schema_version
+            ));
+        }
+        if self.resource_type != OWNERSHIP_RESOURCE_TYPE || self.managed_by != OWNERSHIP_MANAGER {
+            return Err(anyhow!(
+                "ownership metadata is not managed by {OWNERSHIP_MANAGER} as a volume"
+            ));
+        }
+        if self.volume_id != volume.volume_id {
+            return Err(anyhow!(
+                "ownership metadata volume_id mismatch: expected {}, got {}",
+                volume.volume_id,
+                self.volume_id
+            ));
+        }
+        if self.backing_file != volume.backing_file {
+            return Err(anyhow!(
+                "ownership metadata backing_file mismatch: expected {}, got {}",
+                volume.backing_file.display(),
+                self.backing_file.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn ownership_path(volume: &DesiredVolume) -> Result<PathBuf> {
+    let parent = volume.backing_file.parent().ok_or_else(|| {
+        anyhow!(
+            "backing_file has no parent directory: {}",
+            volume.backing_file.display()
+        )
+    })?;
+    let mut name = volume
+        .backing_file
+        .file_name()
+        .ok_or_else(|| anyhow!("backing_file must have a file name"))?
+        .to_os_string();
+    name.push(".vmswitch-owner.json");
+    Ok(parent.join(name))
+}
+
+fn validate_ownership(volume: &DesiredVolume) -> Result<bool> {
+    let path = ownership_path(volume)?;
+    let contents = match std::fs::read(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read ownership metadata {}", path.display()))
+        }
+    };
+    let metadata: OwnershipMetadata = serde_json::from_slice(&contents)
+        .with_context(|| format!("parse ownership metadata {}", path.display()))?;
+    metadata
+        .validate_for(volume)
+        .with_context(|| format!("validate ownership metadata {}", path.display()))?;
+    Ok(true)
 }
 
 #[derive(Debug, Serialize)]
@@ -203,7 +301,10 @@ pub(crate) fn validate_prerequisites(volume: &DesiredVolume) -> Result<()> {
         ));
     }
     match std::fs::metadata(&volume.backing_file) {
-        Ok(backing) if backing.is_file() => Ok(()),
+        Ok(backing) if backing.is_file() => {
+            validate_ownership(volume)?;
+            Ok(())
+        }
         Ok(_) => Err(anyhow!(
             "backing_file is not a regular file for volume {}: {}",
             volume.volume_id,
@@ -275,14 +376,56 @@ fn wait_for_state(expected: &DesiredVolume, wanted: State) -> bool {
     false
 }
 
+fn reserve_temporary_file(
+    parent: &Path,
+    file_name: &str,
+    purpose: &str,
+) -> Result<(PathBuf, std::fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!(
+            ".{file_name}.{purpose}.{}.{}",
+            std::process::id(),
+            attempt
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("reserve temporary {purpose} file in {}", parent.display())
+                })
+            }
+        }
+    }
+    Err(anyhow!(
+        "could not allocate a temporary {purpose} file in {}",
+        parent.display()
+    ))
+}
+
 fn provision_backing(volume: &DesiredVolume) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
     if std::fs::symlink_metadata(&volume.backing_file).is_ok() {
         return Err(anyhow!(
             "refusing to overwrite existing backing_file for volume {}: {}",
             volume.volume_id,
             volume.backing_file.display()
+        ));
+    }
+    let ownership = ownership_path(volume)?;
+    if std::fs::symlink_metadata(&ownership).is_ok() {
+        return Err(anyhow!(
+            "refusing to replace existing ownership metadata for volume {}: {}",
+            volume.volume_id,
+            ownership.display()
         ));
     }
     validate_prerequisites(volume)?;
@@ -304,32 +447,25 @@ fn provision_backing(volume: &DesiredVolume) -> Result<()> {
         .ok_or_else(|| anyhow!("backing_file must have a file name"))?
         .to_string_lossy();
 
-    let mut temporary_path = None;
-    for attempt in 0..100u32 {
-        let candidate = parent.join(format!(
-            ".{file_name}.provision.{}.{}",
-            std::process::id(),
-            attempt
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                drop(file);
-                temporary_path = Some(candidate);
-                break;
+    let (temporary_path, temporary_file) = reserve_temporary_file(parent, &file_name, "provision")?;
+    drop(temporary_file);
+    let (ownership_temporary_path, mut ownership_temporary_file) =
+        match reserve_temporary_file(parent, &file_name, "ownership") {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = std::fs::remove_file(&temporary_path);
+                return Err(error);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("reserve temporary volume backing file"),
-        }
-    }
-    let temporary_path = temporary_path
-        .ok_or_else(|| anyhow!("could not allocate a temporary volume backing file"))?;
+        };
 
     let result = (|| -> Result<()> {
+        let metadata = OwnershipMetadata::new(volume, source)?;
+        serde_json::to_writer_pretty(&mut ownership_temporary_file, &metadata)
+            .context("serialize volume ownership metadata")?;
+        ownership_temporary_file.write_all(b"\n")?;
+        ownership_temporary_file.sync_all()?;
+        drop(ownership_temporary_file);
+
         let mut copy = Command::new("cp");
         copy.args([
             "--reflink=auto",
@@ -370,14 +506,25 @@ fn provision_backing(volume: &DesiredVolume) -> Result<()> {
                 volume.backing_file.display()
             )
         })?;
+        if let Err(error) = std::fs::hard_link(&ownership_temporary_path, &ownership) {
+            let _ = std::fs::remove_file(&volume.backing_file);
+            return Err(error).with_context(|| {
+                format!(
+                    "publish ownership metadata without overwriting {}",
+                    ownership.display()
+                )
+            });
+        }
         std::fs::File::open(parent)?.sync_all()?;
         std::fs::remove_file(&temporary_path)?;
+        std::fs::remove_file(&ownership_temporary_path)?;
         std::fs::File::open(parent)?.sync_all()?;
         Ok(())
     })();
 
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary_path);
+        let _ = std::fs::remove_file(&ownership_temporary_path);
     }
     result
 }
@@ -498,6 +645,24 @@ fn reconcile_observed(
                 ));
                 continue;
             }
+            match validate_ownership(expected) {
+                Ok(true) => {
+                    report.blockers.push(format!(
+                        "volume {} ownership metadata exists while backing_file is missing; refusing to replace potentially lost data: {}",
+                        expected.volume_id,
+                        expected.backing_file.display()
+                    ));
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    report.blockers.push(format!(
+                        "volume {} has invalid ownership metadata: {error:#}",
+                        expected.volume_id
+                    ));
+                    continue;
+                }
+            }
             let Some(source) = &expected.source_template else {
                 report.blockers.push(format!(
                     "volume {} backing_file is missing and source_template is not configured: {}",
@@ -536,6 +701,13 @@ fn reconcile_observed(
                 "volume {} backing_file is not a regular file: {}",
                 expected.volume_id,
                 expected.backing_file.display()
+            ));
+            continue;
+        }
+        if let Err(error) = validate_ownership(expected) {
+            report.blockers.push(format!(
+                "volume {} has invalid ownership metadata: {error:#}",
+                expected.volume_id
             ));
             continue;
         }
@@ -748,10 +920,71 @@ mod tests {
 
         provision_backing(&volume).unwrap();
         assert_eq!(std::fs::read(&backing).unwrap(), b"immutable template data");
+        let ownership = ownership_path(&volume).unwrap();
+        let metadata: OwnershipMetadata =
+            serde_json::from_slice(&std::fs::read(&ownership).unwrap()).unwrap();
+        assert_eq!(metadata.schema_version, OWNERSHIP_SCHEMA_VERSION);
+        assert_eq!(metadata.managed_by, OWNERSHIP_MANAGER);
+        assert_eq!(metadata.volume_id, volume.volume_id);
+        assert_eq!(metadata.backing_file, backing);
+        assert_eq!(metadata.source_template, source);
+        assert!(validate_ownership(&volume).unwrap());
         std::fs::write(&backing, b"guest changed data").unwrap();
         assert_eq!(std::fs::read(&source).unwrap(), b"immutable template data");
         assert!(provision_backing(&volume).is_err());
         assert_eq!(std::fs::read(&backing).unwrap(), b"guest changed data");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn blocks_mismatched_ownership_metadata() {
+        let directory = test_directory("ownership-mismatch");
+        std::fs::create_dir(&directory).unwrap();
+        let backing = directory.join("volume.raw");
+        let source = directory.join("template.raw");
+        std::fs::write(&backing, b"volume data").unwrap();
+        std::fs::write(&source, b"template data").unwrap();
+
+        let mut desired = desired_fixture();
+        desired.backing_file = backing;
+        desired.source_template = Some(source.clone());
+        let mut metadata = OwnershipMetadata::new(&desired, &source).unwrap();
+        metadata.volume_id = "another-volume".to_owned();
+        std::fs::write(
+            ownership_path(&desired).unwrap(),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+
+        let report = report(desired, observed_fixture(State::Missing));
+        assert!(report.changes.is_empty());
+        assert!(report.blockers[0].contains("volume_id mismatch"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn blocks_orphaned_ownership_metadata_before_reprovisioning() {
+        let directory = test_directory("orphaned-ownership");
+        std::fs::create_dir(&directory).unwrap();
+        let source = directory.join("template.raw");
+        std::fs::write(&source, b"template data").unwrap();
+
+        let mut desired = desired_fixture();
+        desired.backing_file = directory.join("missing.raw");
+        desired.source_template = Some(source.clone());
+        let metadata = OwnershipMetadata::new(&desired, &source).unwrap();
+        std::fs::write(
+            ownership_path(&desired).unwrap(),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        let mut observed = observed_fixture(State::Missing);
+        observed.backing_file_exists = false;
+        observed.backing_file_regular = false;
+
+        let report = report(desired, observed);
+        assert!(report.changes.is_empty());
+        assert!(report.blockers[0].contains("potentially lost data"));
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

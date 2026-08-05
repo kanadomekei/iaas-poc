@@ -98,7 +98,7 @@ sudo ./target/release/vmswitch agent \
 - `nix develop` による再現可能なビルド環境 (clang 18.1.8 / libbpf 1.7.0 / cargo 1.97 / bpftool 7.7.0)
 - eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 5 マップ / 535 命令スロット)
 - BTF の生成確認 (`.maps` DATASEC に pinning 付き 5 マップ、`struct vm_meta` 24 バイト、`struct remote_meta` 8 バイト)
-- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 28 件
+- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 37 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
 - Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **24項目すべて通過**
@@ -174,6 +174,13 @@ reconcileは同じdirectoryの一時ファイルへ`cp --reflink=auto --sparse=a
 `fsync`してからhard linkで公開する。reflink対応filesystemではCoW clone、非対応filesystemでは
 sparse copyにフォールバックする。既存の`backing_file`は上書きしない。backing作成とublk起動は
 別々のreconcile周期で行い、古い観測結果との競合を避ける。
+
+Agentがprovisionしたbackingには、同じdirectoryへ
+`<backing_file>.vmswitch-owner.json`という所有権メタデータもatomicに作成する。メタデータには
+schema version、管理主体、volume ID、backing path、作成元template、作成時刻を記録する。
+既存backingにメタデータがなければ外部管理リソースとして起動できるが、メタデータが存在して
+volume IDやpathがdesiredと一致しない場合は操作をblockする。また、メタデータだけが残っている
+場合はデータ消失の可能性があるため、templateから同じpathへ自動再作成しない。
 
 `logical_block_size`は省略可能で、指定時は`512`、`1024`、`2048`、`4096`のいずれかにする。
 既存のクラウドイメージは一般に512-byte sector前提なので、ublkからOS diskとして公開する場合は
