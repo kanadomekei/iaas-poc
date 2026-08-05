@@ -18,6 +18,7 @@ DEVICE="/dev/ublkb${DEVICE_ID}"
 UNIT="iaas-ublk-${VOLUME_ID}.service"
 WORK_DIR=$(mktemp -d /var/tmp/iaas-poc-ublk-reconcile.XXXXXX)
 BACKING_FILE="$WORK_DIR/backing.raw"
+OWNERSHIP_FILE="$BACKING_FILE.vmswitch-owner.json"
 TEMPLATE_FILE="$WORK_DIR/template.raw"
 PATTERN_FILE="$WORK_DIR/pattern.bin"
 OBSERVED_FILE="$WORK_DIR/observed.bin"
@@ -64,6 +65,15 @@ PROVISION_REPORT=$("$BIN" reconcile --desired "$DESIRED" --apply --json)
 jq -e '.volume_changes[0].resource == "volume_backing" and .volume_changes[0].applied == true' \
   <<<"$PROVISION_REPORT" >/dev/null
 [[ -f "$BACKING_FILE" ]] || { echo "$BACKING_FILE was not provisioned" >&2; exit 1; }
+[[ -f "$OWNERSHIP_FILE" ]] || { echo "$OWNERSHIP_FILE was not created" >&2; exit 1; }
+jq -e \
+  --arg volume_id "$VOLUME_ID" \
+  --arg backing_file "$BACKING_FILE" \
+  --arg source_template "$TEMPLATE_FILE" \
+  '.schema_version == 1 and .resource_type == "volume" and .managed_by == "vmswitch"
+   and .volume_id == $volume_id and .backing_file == $backing_file
+   and .source_template == $source_template' \
+  "$OWNERSHIP_FILE" >/dev/null
 cmp "$TEMPLATE_FILE" "$BACKING_FILE"
 
 echo "missing volumeをreconcile --applyで起動"
