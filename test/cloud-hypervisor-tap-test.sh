@@ -12,10 +12,13 @@ BIN=${BIN:-./target/release/vmswitch}
 ROOT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 START_VM="$ROOT_DIR/scripts/start-cloud-hypervisor.sh"
 STOP_VM="$ROOT_DIR/scripts/stop-cloud-hypervisor.sh"
+INSTALL_AGENT="$ROOT_DIR/scripts/install-node-agent.sh"
 WORK_DIR=${WORK_DIR:-/var/tmp/iaas-poc-cloud-hypervisor}
 CACHE_DIR="$WORK_DIR/cache"
 mkdir -p "$CACHE_DIR"
 RUN_DIR=$(mktemp -d "$WORK_DIR/run.XXXXXX")
+API_DIR=$(mktemp -d /run/iaas-poc.XXXXXX)
+API_SOCKET="$API_DIR/vm001.sock"
 
 BRIDGE=br-iaas
 TAP=tap-vm001
@@ -32,7 +35,7 @@ FIRMWARE_SHA256=9fb511fc0dd423d90a79615a90a8ace9b9e078b4a115ea2c459e0ac2f4e60218
 
 CH_PID=""
 CH_UNIT="iaas-vm-vm001.service"
-AGENT_PID=""
+AGENT_UNIT="vmswitch-agent.service"
 pass=0
 fail=0
 ok() { echo -e "  \033[32mPASS\033[0m $*"; pass=$((pass + 1)); }
@@ -41,16 +44,16 @@ info() { echo -e "\033[36m==\033[0m $*"; }
 
 cleanup() {
   status=$?
-  if [ -n "$AGENT_PID" ] && kill -0 "$AGENT_PID" 2>/dev/null; then
-    kill "$AGENT_PID" 2>/dev/null || true
-    wait "$AGENT_PID" 2>/dev/null || true
-  fi
+  systemctl stop "$AGENT_UNIT" 2>/dev/null || true
   "$STOP_VM" vm001 2>/dev/null || true
   ip link del "$TAP" 2>/dev/null || true
   ip link del "$BRIDGE" 2>/dev/null || true
   rm -rf /sys/fs/bpf/vmswitch 2>/dev/null || true
   if [[ "$RUN_DIR" == "$WORK_DIR"/run.* ]]; then
     rm -rf "$RUN_DIR"
+  fi
+  if [[ "$API_DIR" == /run/iaas-poc.* ]]; then
+    rm -rf "$API_DIR"
   fi
   return "$status"
 }
@@ -114,6 +117,10 @@ done
 mkdir -p /sys/fs/bpf
 mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf
 
+"$INSTALL_AGENT" "$BIN" >/dev/null
+sed -i 's/^VMSWITCH_INTERVAL_MS=.*/VMSWITCH_INTERVAL_MS=200/' \
+  /etc/iaas-poc/vmswitch-agent.env
+
 info "Cloud Hypervisor firmwareとUbuntu Noble imageを準備"
 FIRMWARE=$(download_firmware)
 SOURCE_IMAGE=$(download_ubuntu_image)
@@ -165,7 +172,7 @@ rm -rf /sys/fs/bpf/vmswitch
 "$BIN" allow --vm-id "$VM_ID" --cidr "$HOST_IP/32"
 
 DESIRED_SOURCE="$RUN_DIR/desired-source.json"
-DESIRED_STATE="$RUN_DIR/desired.json"
+DESIRED_STATE="/var/lib/iaas-poc/desired.json"
 cat >"$DESIRED_SOURCE" <<EOF
 {
   "vms": [
@@ -197,7 +204,7 @@ info "Cloud Hypervisor VMをtransient serviceとして起動"
 SERIAL_LOG="$RUN_DIR/serial.log"
 CH_LOG="$RUN_DIR/cloud-hypervisor.log"
 "$START_VM" vm001 cloud-hypervisor \
-  --api-socket "$RUN_DIR/api.sock" \
+  --api-socket "$API_SOCKET" \
   --firmware "$FIRMWARE" \
   --disk path="$GUEST_DISK" path="$SEED_DISK" \
   --cpus boot=2 \
@@ -311,49 +318,78 @@ after=$(counter drop_spoof_ip)
 assert_increased "偽装IPをdrop" "$before" "$after"
 
 info "T4: 常駐agentが後から発生したeBPF登録driftを自動修復"
-AGENT_LOG="$RUN_DIR/agent.jsonl"
-"$BIN" agent \
-  --desired "$DESIRED_STATE" \
-  --interval-ms 200 \
-  --iterations 20 \
-  --json >"$AGENT_LOG" &
-AGENT_PID=$!
+systemctl start "$AGENT_UNIT"
+sleep 0.6
+AGENT_PID=$(systemctl show --property=MainPID --value "$AGENT_UNIT")
+AGENT_PPID=$(ps -o ppid= -p "$AGENT_PID" | tr -d ' ')
+if systemctl is-active --quiet "$AGENT_UNIT" \
+  && [ "$AGENT_PID" -gt 1 ] \
+  && [ "$AGENT_PPID" -eq 1 ]; then
+  ok "systemd serviceとしてagentが継続reconcileを開始した"
+else
+  ng "systemd serviceとしてagentを起動できない"
+  systemctl status "$AGENT_UNIT" --no-pager || true
+fi
 
-agent_ready=false
+"$INSTALL_AGENT" "$BIN" >/dev/null
+AFTER_REINSTALL_PID=$(systemctl show --property=MainPID --value "$AGENT_UNIT")
+if systemctl is-active --quiet "$AGENT_UNIT" \
+  && [ "$AFTER_REINSTALL_PID" = "$AGENT_PID" ]; then
+  ok "稼働中agentのbinaryとunitをatomicに再導入した"
+else
+  ng "再導入によって稼働中agentが停止または再起動した"
+fi
+
+systemctl restart "$AGENT_UNIT"
+sleep 0.3
+RESTARTED_PID=$(systemctl show --property=MainPID --value "$AGENT_UNIT")
+if systemctl is-active --quiet "$AGENT_UNIT" \
+  && [ "$RESTARTED_PID" -gt 1 ] \
+  && [ "$RESTARTED_PID" != "$AGENT_PID" ]; then
+  ok "systemctl restart後にagentが現実から再開した"
+else
+  ng "systemctl restart後にagentが再開しない"
+fi
+
+echo 'not-json' >"$DESIRED_STATE"
+sleep 0.6
+AFTER_INVALID_PID=$(systemctl show --property=MainPID --value "$AGENT_UNIT")
+if systemctl is-active --quiet "$AGENT_UNIT" \
+  && [ "$AFTER_INVALID_PID" = "$RESTARTED_PID" ]; then
+  ok "期待状態が壊れてもagentは再起動せず次周期を待つ"
+else
+  ng "壊れた期待状態でagentが停止または再起動した"
+fi
+"$BIN" write-desired --from "$DESIRED_SOURCE" --out "$DESIRED_STATE" >/dev/null
+
+"$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant 99 --ip "$VM_IP" --mac "$VM_MAC" >/dev/null
+repaired=false
 for _ in $(seq 1 50); do
-  if [ -f "$AGENT_LOG" ] && [ "$(wc -l <"$AGENT_LOG")" -ge 2 ]; then
-    agent_ready=true
+  if [ "$("$BIN" observe --json | jq -r '.[0].taps[0].bpf_vm.tenant_id')" = "$TENANT" ]; then
+    repaired=true
     break
   fi
   sleep 0.1
 done
-if [ "$agent_ready" = true ] && jq -s -e 'length >= 2 and all(.[]; .error == null)' "$AGENT_LOG" >/dev/null; then
-  ok "agentが正常状態を複数周期reconcileした"
-else
-  ng "agentが継続reconcileを開始できない"
-  cat "$AGENT_LOG" 2>/dev/null || true
-fi
-
-"$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant 99 --ip "$VM_IP" --mac "$VM_MAC" >/dev/null
-wait "$AGENT_PID"
-AGENT_PID=""
 REPAIRED_JSON=$("$BIN" observe --json)
-if jq -s -e \
-  'any(.[];
-     .report != null
-     and .report.converged
-     and any(.report.changes[]?;
-       .resource == "bpf_vm_registration"
-       and .applied
-       and (.reason | contains("tenant=99"))))' \
-  "$AGENT_LOG" >/dev/null \
+AGENT_JOURNAL=$(journalctl -u "$AGENT_UNIT" --no-pager -o cat)
+if [ "$repaired" = true ] \
   && jq -e \
     '.[0].taps[0].bpf_vm.tenant_id == 7 and .[0].issues == []' \
-    <<<"$REPAIRED_JSON" >/dev/null; then
-  ok "常駐agentが後発のtenant driftをtenant=7へ修復した"
+    <<<"$REPAIRED_JSON" >/dev/null \
+  && jq -Rse \
+    '[splits("\\n") | fromjson?]
+     | any(.[];
+         .report != null
+         and any(.report.changes[]?;
+           .resource == "bpf_vm_registration"
+           and .applied
+           and (.reason | contains("tenant=99"))))' \
+    <<<"$AGENT_JOURNAL" >/dev/null; then
+  ok "復旧した期待状態を読み直し、後発tenant driftを自動修復した"
 else
   ng "常駐agentがeBPF登録を修復できない"
-  cat "$AGENT_LOG"
+  echo "$AGENT_JOURNAL"
   echo "$REPAIRED_JSON"
 fi
 

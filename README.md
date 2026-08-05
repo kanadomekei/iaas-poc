@@ -12,6 +12,9 @@ iaas-poc/
 ├── build.rs               # BPF の自動ビルド (clang -target bpf → llvm-strip -g)
 ├── scripts/start-cloud-hypervisor.sh # systemd transient serviceでVM起動
 ├── scripts/stop-cloud-hypervisor.sh  # VM停止
+├── scripts/install-node-agent.sh      # node agentのbinary/unitをsystemdへ導入
+├── systemd/vmswitch-agent.service     # hardening済み常駐agent unit
+├── systemd/vmswitch-agent.env         # desired state pathと周期の既定値
 ├── test/netns-test.sh     # 単一ホスト検証ハーネス (要 root)
 ├── test/vxlan-e2e-test.sh # 3コンテナで2ホスト + 偽装VTEPを検証
 ├── test/cloud-hypervisor-tap-test.sh           # 実VM + TAP 統合テスト
@@ -89,9 +92,9 @@ sudo ./target/release/vmswitch agent \
 - Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 13 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
-- Cloud Hypervisor v53.0 + Ubuntu Noble の実VM/TAPテスト **14項目すべて通過**
+- Cloud Hypervisor v53.0 + Ubuntu Noble の実VM/TAPテスト **17項目すべて通過**
 - IPv4/ARPアンチスプーフィング、ローカル/リモートのテナント分離、SG、VXLAN往復、MTU 1450、誤VNI、未登録宛先、偽装VTEPをカウンタで確認
-- systemd transient serviceとして実VMを起動し、起動スクリプト終了後の生存、PPID=1、別プロセスからの状態復元、API ping、TAP/eBPF登録の照合、常駐agentによる後発tenant driftの自動修復、不正な期待状態更新からの保護、SSH、host↔VM通信、SG許可、guest内からのIP偽装dropを確認
+- systemd transient serviceとして実VMを起動し、起動スクリプト終了後の生存、PPID=1、別プロセスからの状態復元、API ping、TAP/eBPF登録の照合、稼働中agentのatomic再導入、systemd再起動、壊れた期待状態を跨ぐ生存、復旧後のtenant drift自動修復、SSH、host↔VM通信、SG許可、guest内からのIP偽装dropを確認
 
 ### 未検証
 
@@ -130,6 +133,21 @@ reconcileは勝手に作成・削除せずblocking driftとして報告する。
 親ディレクトリの`fsync`という順で更新する。`agent`は各周期でファイルを開き直すため、
 更新を再起動なしで取り込める。JSONの破損、観測エラー、blocking driftが発生しても常駐処理は
 終了せず、周期ごとの結果をJSON Linesで出力して次回のreconcileを続ける。
+
+本番ホストへnode agentを導入する場合:
+
+```bash
+sudo ./scripts/install-node-agent.sh ./target/release/vmswitch
+sudo ./target/release/vmswitch write-desired \
+  --from desired.json --out /var/lib/iaas-poc/desired.json
+sudo systemctl start vmswitch-agent
+sudo journalctl -u vmswitch-agent -f -o cat
+```
+
+周期や期待状態のパスは`/etc/iaas-poc/vmswitch-agent.env`で変更する。unitは
+`CAP_BPF`・`CAP_NET_ADMIN`・`CAP_PERFMON`だけを残し、filesystemを原則read-onlyにした上で
+`/sys/fs/bpf`だけを書き込み可能にする。`PrivateTmp=yes`のため、Cloud HypervisorのAPI socketは
+隔離される`/tmp`・`/var/tmp`ではなく、`/run/iaas`などの共有runtime directoryへ置く。
 
 ## ハマりどころ (この PoC で実際に踏んだもの)
 

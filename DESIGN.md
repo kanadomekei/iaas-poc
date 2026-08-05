@@ -270,6 +270,12 @@ RBDとの照合はストレージ実装時に追加する。これがあれば�
 atomic renameを行う。これによりagentが部分書き込みを読むことを避け、更新失敗時には直前の
 正常な期待状態を維持する。
 
+本番では`vmswitch-agent.service`がagentプロセスを所有し、`Restart=always`でクラッシュから
+再起動する。unitは必要なBPF/network capabilityと`/sys/fs/bpf`への書き込みだけを許す。
+`PrivateTmp=yes`で`/tmp`と`/var/tmp`は隔離されるため、VMとのAPI socketは共有される
+`/run/iaas/<vm-id>.sock`に置く。agent再起動後もsystemd、`/proc`、API socket、TAP、pinned mapを
+再観測するため、agent固有のcheckpointは必要としない。
+
 ### ③ ID 体系
 
 後から変えられない。**同じ ID で串刺しにする**と `observe()` が書きやすい。
@@ -326,9 +332,11 @@ flake.nix              nix devShell（clang18 / libbpf1.7 / bpftool7.7 / cargo1.
 bpf/vmswitch.bpf.c     データプレーン（eBPF, C, 2 プログラム / 5 マップ / 535 命令スロット）
 src/main.rs            ローダ + 制御プレーン（Rust, aya 0.13）
 build.rs               clang -target bpf → llvm-strip -g を cargo から自動実行
+systemd/vmswitch-agent.service hardening済みnode agent unit
+scripts/install-node-agent.sh binaryとunitの導入（稼働中binaryもatomicに更新）
 test/netns-test.sh     実機検証ハーネス（要 root、12項目を自動判定）
 test/vxlan-e2e-test.sh 3コンテナで2ホスト + 偽装VTEPを再現（8項目）
-test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + 常駐agent（14項目）
+test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + systemd agent（17項目）
 ```
 
 ### 実装済みの分離
@@ -349,8 +357,10 @@ test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + 常駐agent（14�
   未登録宛先、登録元と異なるVTEPのdrop
 - **実VMで確認済み**: Cloud Hypervisor v53.0 + Ubuntu Noble、UEFI/cloud-init、virtio-net/TAP、
   transient serviceへのプロセス分離、起動スクリプト終了後の生存、systemd・`/proc`・API ping・
-  TAP・eBPF mapからの状態復元、常駐agentによる後発tenant driftの自動修復、atomicな期待状態更新、
-  host↔VM通信、SG許可、guest内で追加した偽装IPv4のdrop（14項目）
+  TAP・eBPF mapからの状態復元、稼働中agentのatomic再導入、systemd再起動、
+  壊れた期待状態を跨ぐ生存、復旧後のtenant drift自動修復、atomicな期待状態更新、
+  host↔VM通信、SG許可、
+  guest内で追加した偽装IPv4のdrop（17項目）
 - **未検証**: 物理ホスト2台、暗号学的ホスト認証、物理NICを含むbridge、Talos、
   複数VM、RBD状態との照合
 
