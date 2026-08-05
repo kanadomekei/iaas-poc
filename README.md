@@ -89,7 +89,7 @@ sudo ./target/release/vmswitch agent \
 - `nix develop` による再現可能なビルド環境 (clang 18.1.8 / libbpf 1.7.0 / cargo 1.97 / bpftool 7.7.0)
 - eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 5 マップ / 535 命令スロット)
 - BTF の生成確認 (`.maps` DATASEC に pinning 付き 5 マップ、`struct vm_meta` 24 バイト、`struct remote_meta` 8 バイト)
-- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 21 件
+- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 27 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
 - Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **24項目すべて通過**
@@ -133,6 +133,30 @@ Allow-listは削除を先に適用して途中失敗時もfail-closedに保ち�
 `vmswitch attach`子プロセスで再attachする。TC状態を観測できない場合は自動操作せずblockerにする。
 複数VMでmap keyやL2 identityが衝突しないよう、VM ID、dataplane ID、TAP、IPv4、MACは期待状態の
 検証時に一意性を強制する。
+
+ublk volumeも同じ期待状態へ含められる。`missing`ならsystemd transient serviceとして起動し、
+userspace server障害後の`QUIESCED`なら`rublk recover`を`Type=forking`の新しいunitとして実行する。
+`LIVE`でもsystemd所有でないvolumeや解釈不能な状態は自動操作せずblockerにする。volumeの削除は
+データ所有権の判断が必要なためreconcile対象外である。
+
+```json
+{
+  "volumes": [
+    {
+      "volume_id": "vm002-root",
+      "device_id": 0,
+      "rublk": "/home/kanadome/.cargo/bin/rublk",
+      "backing_file": "/var/lib/iaas-poc/volumes/vm002.raw",
+      "buffered_io": false
+    }
+  ],
+  "vms": []
+}
+```
+
+VMの`launch.disks[].path`には通常ファイルだけでなく`/dev/ublkb0`のようなブロックデバイスも
+指定できる。volumeを起動・復旧した周期ではVM操作を次の観測周期へ送り、古い観測結果との競合を
+避ける。`volume_id`と`device_id`はそれぞれノード内で一意でなければならない。
 
 既存のfirmware・disk・bridgeからmissing VMを起動する場合は、そのVMに`launch`を明示する:
 

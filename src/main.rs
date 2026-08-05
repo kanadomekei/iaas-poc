@@ -12,6 +12,7 @@
 // 別のプロセスからポリシーを更新できる (= 制御プレーンとデータプレーンの分離)。
 
 use std::net::Ipv4Addr;
+use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -259,7 +260,20 @@ struct ObservedBpfVm {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DesiredState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    volumes: Vec<DesiredVolume>,
     vms: Vec<DesiredVm>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DesiredVolume {
+    volume_id: String,
+    device_id: u32,
+    rublk: PathBuf,
+    backing_file: PathBuf,
+    #[serde(default)]
+    buffered_io: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -310,7 +324,18 @@ struct ReconcileReport {
     apply: bool,
     converged: bool,
     changes: Vec<ReconcileChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    volume_changes: Vec<VolumeReconcileChange>,
     blockers: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct VolumeReconcileChange {
+    volume_id: String,
+    resource: &'static str,
+    device: String,
+    reason: String,
+    applied: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -350,6 +375,28 @@ impl ObservedVm {
     fn healthy(&self) -> bool {
         self.issues.is_empty()
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum ObservedVolumeState {
+    Missing,
+    Live,
+    Quiesced,
+    Unknown,
+}
+
+#[derive(Debug, Serialize)]
+struct ObservedVolume {
+    volume_id: String,
+    unit: String,
+    device_id: u32,
+    device: String,
+    device_exists: bool,
+    active_state: String,
+    sub_state: String,
+    main_pid: u32,
+    state: ObservedVolumeState,
 }
 
 fn command_stdout(mut command: Command, description: &str) -> Result<String> {
@@ -632,6 +679,83 @@ fn observe_vms() -> Result<Vec<ObservedVm>> {
     Ok(observed)
 }
 
+fn parse_rublk_state(output: &str) -> ObservedVolumeState {
+    if output.lines().any(|line| line.contains("state LIVE")) {
+        ObservedVolumeState::Live
+    } else if output.lines().any(|line| line.contains("state QUIESCED")) {
+        ObservedVolumeState::Quiesced
+    } else {
+        ObservedVolumeState::Unknown
+    }
+}
+
+fn observe_volume(expected: &DesiredVolume) -> ObservedVolume {
+    let unit = format!("iaas-ublk-{}.service", expected.volume_id);
+    let device = format!("/dev/ublkb{}", expected.device_id);
+    let device_exists = std::fs::metadata(&device)
+        .ok()
+        .is_some_and(|metadata| metadata.file_type().is_block_device());
+
+    let mut show = Command::new("systemctl");
+    show.args([
+        "show",
+        &unit,
+        "--no-pager",
+        "--property=ActiveState",
+        "--property=SubState",
+        "--property=MainPID",
+    ]);
+    let properties = show
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|output| systemd_properties(&output))
+        .unwrap_or_default();
+    let active_state = properties
+        .get("ActiveState")
+        .cloned()
+        .unwrap_or_else(|| "inactive".to_owned());
+    let sub_state = properties
+        .get("SubState")
+        .cloned()
+        .unwrap_or_else(|| "dead".to_owned());
+    let main_pid = properties
+        .get("MainPID")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+
+    let state = if !device_exists {
+        ObservedVolumeState::Missing
+    } else {
+        let mut list = Command::new(&expected.rublk);
+        list.args(["list", "--number", &expected.device_id.to_string()]);
+        list.output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map_or(ObservedVolumeState::Unknown, |output| {
+                parse_rublk_state(&output)
+            })
+    };
+
+    ObservedVolume {
+        volume_id: expected.volume_id.clone(),
+        unit,
+        device_id: expected.device_id,
+        device,
+        device_exists,
+        active_state,
+        sub_state,
+        main_pid,
+        state,
+    }
+}
+
+fn observe_volumes(expected: &[DesiredVolume]) -> Vec<ObservedVolume> {
+    expected.iter().map(observe_volume).collect()
+}
+
 fn cmd_observe(json: bool, strict: bool) -> Result<()> {
     let observed = observe_vms()?;
     if json {
@@ -689,6 +813,35 @@ fn valid_tap_name(tap: &str) -> bool {
 }
 
 fn validate_desired_state(desired: &DesiredState) -> Result<()> {
+    let mut volume_ids = std::collections::HashSet::new();
+    let mut volume_device_ids = std::collections::HashSet::new();
+    for volume in &desired.volumes {
+        if !valid_vm_id(&volume.volume_id) {
+            return Err(anyhow!("invalid desired volume_id: {}", volume.volume_id));
+        }
+        if !volume_ids.insert(&volume.volume_id) {
+            return Err(anyhow!("duplicate desired volume_id: {}", volume.volume_id));
+        }
+        if !volume_device_ids.insert(volume.device_id) {
+            return Err(anyhow!(
+                "duplicate desired ublk device_id: {}",
+                volume.device_id
+            ));
+        }
+        if !volume.rublk.is_absolute() {
+            return Err(anyhow!(
+                "rublk must be an absolute path for volume {}",
+                volume.volume_id
+            ));
+        }
+        if !volume.backing_file.is_absolute() {
+            return Err(anyhow!(
+                "backing_file must be an absolute path for volume {}",
+                volume.volume_id
+            ));
+        }
+    }
+
     let mut vm_ids = std::collections::HashSet::new();
     let mut dataplane_ids = std::collections::HashSet::new();
     let mut taps = std::collections::HashSet::new();
@@ -802,19 +955,29 @@ fn validate_launch_prerequisites(vm: &DesiredVm) -> Result<()> {
             launch.cloud_hypervisor.display()
         ));
     }
-    for (kind, path) in std::iter::once(("firmware", launch.firmware.as_path())).chain(
-        launch
-            .disks
-            .iter()
-            .map(|disk| ("disk", disk.path.as_path())),
-    ) {
-        let metadata = std::fs::metadata(path)
-            .with_context(|| format!("stat launch {kind} for {}: {}", vm.vm_id, path.display()))?;
-        if !metadata.is_file() {
+    let firmware = std::fs::metadata(&launch.firmware).with_context(|| {
+        format!(
+            "stat launch firmware for {}: {}",
+            vm.vm_id,
+            launch.firmware.display()
+        )
+    })?;
+    if !firmware.is_file() {
+        return Err(anyhow!(
+            "launch firmware is not a regular file for {}: {}",
+            vm.vm_id,
+            launch.firmware.display()
+        ));
+    }
+    for disk in &launch.disks {
+        let metadata = std::fs::metadata(&disk.path).with_context(|| {
+            format!("stat launch disk for {}: {}", vm.vm_id, disk.path.display())
+        })?;
+        if !metadata.is_file() && !metadata.file_type().is_block_device() {
             return Err(anyhow!(
-                "launch {kind} is not a regular file for {}: {}",
+                "launch disk is not a regular file or block device for {}: {}",
                 vm.vm_id,
-                path.display()
+                disk.path.display()
             ));
         }
     }
@@ -822,6 +985,38 @@ fn validate_launch_prerequisites(vm: &DesiredVm) -> Result<()> {
 }
 
 fn validate_all_launch_prerequisites(desired: &DesiredState) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for volume in &desired.volumes {
+        let rublk = std::fs::metadata(&volume.rublk).with_context(|| {
+            format!(
+                "stat rublk for volume {}: {}",
+                volume.volume_id,
+                volume.rublk.display()
+            )
+        })?;
+        if !rublk.is_file() || rublk.permissions().mode() & 0o111 == 0 {
+            return Err(anyhow!(
+                "rublk is not executable for volume {}: {}",
+                volume.volume_id,
+                volume.rublk.display()
+            ));
+        }
+        let backing = std::fs::metadata(&volume.backing_file).with_context(|| {
+            format!(
+                "stat backing_file for volume {}: {}",
+                volume.volume_id,
+                volume.backing_file.display()
+            )
+        })?;
+        if !backing.is_file() {
+            return Err(anyhow!(
+                "backing_file is not a regular file for volume {}: {}",
+                volume.volume_id,
+                volume.backing_file.display()
+            ));
+        }
+    }
     for vm in &desired.vms {
         validate_launch_prerequisites(vm)?;
     }
@@ -1047,6 +1242,207 @@ fn bpf_registration_matches(desired: &DesiredVm, actual: &ObservedBpfVm) -> Resu
         && parse_mac(&actual.mac)? == parse_mac(&desired.mac)?)
 }
 
+fn wait_for_volume(expected: &DesiredVolume, wanted: ObservedVolumeState) -> bool {
+    for _ in 0..50 {
+        let observed = observe_volume(expected);
+        if observed.state == wanted && observed.active_state == "active" && observed.main_pid > 0 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+fn start_volume(volume: &DesiredVolume) -> Result<()> {
+    validate_all_launch_prerequisites(&DesiredState {
+        volumes: vec![DesiredVolume {
+            volume_id: volume.volume_id.clone(),
+            device_id: volume.device_id,
+            rublk: volume.rublk.clone(),
+            backing_file: volume.backing_file.clone(),
+            buffered_io: volume.buffered_io,
+        }],
+        vms: Vec::new(),
+    })?;
+
+    let unit = format!("iaas-ublk-{}.service", volume.volume_id);
+    collect_systemd_unit(&unit)?;
+    let mut start = Command::new("systemd-run");
+    start
+        .arg(format!("--unit={unit}"))
+        .arg("--slice=iaas-storage.slice")
+        .arg("--service-type=exec")
+        .arg("--collect")
+        .arg("--expand-environment=no")
+        .arg("--property=Restart=no")
+        .arg("--property=KillMode=mixed")
+        .arg("--property=TimeoutStopSec=10s")
+        .arg(format!(
+            "--description=IaaS ublk volume {}",
+            volume.volume_id
+        ))
+        .arg("--")
+        .arg(&volume.rublk)
+        .args(["add", "loop", "--number"])
+        .arg(volume.device_id.to_string())
+        .arg("--file")
+        .arg(&volume.backing_file)
+        .args(["--user-recovery", "--foreground"]);
+    if volume.buffered_io {
+        start.arg("--buffered-io");
+    }
+    run_checked(start, &format!("start ublk volume {}", volume.volume_id))?;
+    if !wait_for_volume(volume, ObservedVolumeState::Live) {
+        return Err(anyhow!(
+            "ublk volume {} did not become LIVE under systemd",
+            volume.volume_id
+        ));
+    }
+    Ok(())
+}
+
+fn systemd_unit_load_state(unit: &str) -> String {
+    let mut show = Command::new("systemctl");
+    show.args(["show", "--property=LoadState", "--value", unit]);
+    show.output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|output| output.trim().to_owned())
+        .unwrap_or_default()
+}
+
+fn collect_systemd_unit(unit: &str) -> Result<()> {
+    for args in [["stop", unit], ["reset-failed", unit]] {
+        let _ = Command::new("systemctl").args(args).output();
+    }
+    for _ in 0..50 {
+        let load_state = systemd_unit_load_state(unit);
+        if load_state.is_empty() || load_state == "not-found" {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(anyhow!("{unit} was not collected"))
+}
+
+fn recover_volume(volume: &DesiredVolume) -> Result<()> {
+    let unit = format!("iaas-ublk-{}.service", volume.volume_id);
+    collect_systemd_unit(&unit).context("collect failed ublk unit before recovery")?;
+
+    let mut recover = Command::new("systemd-run");
+    recover
+        .arg(format!("--unit={unit}"))
+        .arg("--slice=iaas-storage.slice")
+        .arg("--service-type=forking")
+        .arg("--collect")
+        .arg("--expand-environment=no")
+        .arg("--property=Restart=no")
+        .arg("--property=KillMode=mixed")
+        .arg("--property=TimeoutStartSec=10s")
+        .arg("--property=TimeoutStopSec=10s")
+        .arg(format!(
+            "--description=Recovered IaaS ublk volume {}",
+            volume.volume_id
+        ))
+        .arg("--")
+        .arg(&volume.rublk)
+        .args(["recover", "--number"])
+        .arg(volume.device_id.to_string());
+    run_checked(
+        recover,
+        &format!("recover ublk volume {}", volume.volume_id),
+    )?;
+    if !wait_for_volume(volume, ObservedVolumeState::Live) {
+        return Err(anyhow!(
+            "ublk volume {} did not return to LIVE under systemd",
+            volume.volume_id
+        ));
+    }
+    Ok(())
+}
+
+fn reconcile_volumes(
+    desired: &[DesiredVolume],
+    observed: &[ObservedVolume],
+    apply: bool,
+    report: &mut ReconcileReport,
+) {
+    let mut awaiting_observation = false;
+    for expected in desired {
+        let Some(actual) = observed
+            .iter()
+            .find(|volume| volume.volume_id == expected.volume_id)
+        else {
+            report.blockers.push(format!(
+                "volume {} could not be observed",
+                expected.volume_id
+            ));
+            continue;
+        };
+        let mut planned = None;
+        match actual.state {
+            ObservedVolumeState::Missing => {
+                if actual.active_state == "active" || actual.main_pid > 0 {
+                    report.blockers.push(format!(
+                        "volume {} unit is active but {} is missing",
+                        expected.volume_id, actual.device
+                    ));
+                } else {
+                    planned = Some(("systemd unit and block device are missing", false));
+                }
+            }
+            ObservedVolumeState::Quiesced => {
+                planned = Some(("ublk device is QUIESCED", true));
+            }
+            ObservedVolumeState::Live => {
+                if actual.active_state != "active" || actual.main_pid == 0 {
+                    report.blockers.push(format!(
+                        "volume {} is LIVE but is not owned by an active systemd service",
+                        expected.volume_id
+                    ));
+                }
+            }
+            ObservedVolumeState::Unknown => report.blockers.push(format!(
+                "volume {} state could not be determined for {}",
+                expected.volume_id, actual.device
+            )),
+        }
+
+        if let Some((reason, recovery)) = planned {
+            let mut applied = false;
+            if apply {
+                let result = if recovery {
+                    recover_volume(expected)
+                } else {
+                    start_volume(expected)
+                };
+                match result {
+                    Ok(()) => {
+                        applied = true;
+                        awaiting_observation = true;
+                    }
+                    Err(error) => report.blockers.push(format!(
+                        "failed to reconcile volume {}: {error:#}",
+                        expected.volume_id
+                    )),
+                }
+            }
+            report.volume_changes.push(VolumeReconcileChange {
+                volume_id: expected.volume_id.clone(),
+                resource: "volume_runtime",
+                device: actual.device.clone(),
+                reason: reason.to_owned(),
+                applied,
+            });
+        }
+    }
+    report.converged = report.converged
+        && !awaiting_observation
+        && report.volume_changes.iter().all(|change| change.applied)
+        && report.blockers.is_empty();
+}
+
 fn reconcile(
     desired: &DesiredState,
     observed: &[ObservedVm],
@@ -1227,6 +1623,7 @@ fn reconcile(
         apply,
         converged,
         changes,
+        volume_changes: Vec::new(),
         blockers,
     }
 }
@@ -1242,9 +1639,44 @@ fn load_desired_state(desired_path: &std::path::Path) -> Result<DesiredState> {
 
 fn reconcile_from_path(desired_path: &std::path::Path, apply: bool) -> Result<ReconcileReport> {
     let desired = load_desired_state(desired_path)?;
+    let observed_volumes = observe_volumes(&desired.volumes);
+    let mut volume_report = ReconcileReport {
+        apply,
+        converged: true,
+        changes: Vec::new(),
+        volume_changes: Vec::new(),
+        blockers: Vec::new(),
+    };
+    reconcile_volumes(
+        &desired.volumes,
+        &observed_volumes,
+        apply,
+        &mut volume_report,
+    );
+
+    // A VM may reference /dev/ublkbN.  After creating or recovering a volume,
+    // defer VM work until the next observation cycle instead of racing udev or
+    // launching with a stale pre-volume snapshot.
+    if apply
+        && volume_report
+            .volume_changes
+            .iter()
+            .any(|change| change.applied)
+    {
+        return Ok(volume_report);
+    }
+
     let observed = observe_vms()?;
-    let observed_sg = observe_sg_policies()?;
-    Ok(reconcile(&desired, &observed, &observed_sg, apply))
+    let observed_sg = if desired.vms.is_empty() {
+        ObservedSgPolicies::new()
+    } else {
+        observe_sg_policies()?
+    };
+    let mut report = reconcile(&desired, &observed, &observed_sg, apply);
+    report.volume_changes = volume_report.volume_changes;
+    report.blockers.extend(volume_report.blockers);
+    report.converged = report.converged && volume_report.converged && report.blockers.is_empty();
+    Ok(report)
 }
 
 fn cmd_reconcile(desired_path: &std::path::Path, apply: bool, json: bool) -> Result<()> {
@@ -1260,6 +1692,13 @@ fn cmd_reconcile(desired_path: &std::path::Path, apply: bool, json: bool) -> Res
             println!(
                 "  {action}: {} {} on {} ({})",
                 change.vm_id, change.resource, change.tap, change.reason
+            );
+        }
+        for change in &report.volume_changes {
+            let action = if change.applied { "applied" } else { "planned" };
+            println!(
+                "  {action}: volume {} {} on {} ({})",
+                change.volume_id, change.resource, change.device, change.reason
             );
         }
         for blocker in &report.blockers {
@@ -1384,7 +1823,7 @@ fn cmd_agent(
                 "iteration={} converged={} changes={} blockers={}",
                 tick.iteration,
                 tick.converged,
-                report.changes.len(),
+                report.changes.len() + report.volume_changes.len(),
                 report.blockers.len()
             );
         }
@@ -1713,6 +2152,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_rublk_device_states() {
+        assert_eq!(
+            parse_rublk_state("dev id 0 flags 0x2604a state LIVE\n"),
+            ObservedVolumeState::Live
+        );
+        assert_eq!(
+            parse_rublk_state("dev id 0 flags 0x2604a state QUIESCED\n"),
+            ObservedVolumeState::Quiesced
+        );
+        assert_eq!(
+            parse_rublk_state("dev id 0 state DEAD\n"),
+            ObservedVolumeState::Unknown
+        );
+    }
+
+    #[test]
     fn recovers_api_socket_and_taps_from_process_arguments() {
         let args = [
             "cloud-hypervisor",
@@ -1754,6 +2209,7 @@ mod tests {
 
     fn desired_fixture() -> DesiredState {
         DesiredState {
+            volumes: Vec::new(),
             vms: vec![DesiredVm {
                 vm_id: "vm001".to_owned(),
                 dataplane_vm_id: 1,
@@ -1765,6 +2221,83 @@ mod tests {
                 launch: None,
             }],
         }
+    }
+
+    fn desired_volume_fixture() -> DesiredVolume {
+        DesiredVolume {
+            volume_id: "root-volume".to_owned(),
+            device_id: 0,
+            rublk: PathBuf::from("/usr/local/bin/rublk"),
+            backing_file: PathBuf::from("/var/lib/iaas/volumes/root.raw"),
+            buffered_io: false,
+        }
+    }
+
+    fn observed_volume_fixture(state: ObservedVolumeState) -> ObservedVolume {
+        let owned = state == ObservedVolumeState::Live;
+        ObservedVolume {
+            volume_id: "root-volume".to_owned(),
+            unit: "iaas-ublk-root-volume.service".to_owned(),
+            device_id: 0,
+            device: "/dev/ublkb0".to_owned(),
+            device_exists: state != ObservedVolumeState::Missing,
+            active_state: if owned { "active" } else { "inactive" }.to_owned(),
+            sub_state: if owned { "running" } else { "dead" }.to_owned(),
+            main_pid: if owned { 42 } else { 0 },
+            state,
+        }
+    }
+
+    fn reconcile_volume_fixture(observed: ObservedVolume) -> ReconcileReport {
+        let desired = DesiredState {
+            volumes: vec![desired_volume_fixture()],
+            vms: Vec::new(),
+        };
+        let mut report = reconcile(&desired, &[], &ObservedSgPolicies::new(), false);
+        reconcile_volumes(&desired.volumes, &[observed], false, &mut report);
+        report
+    }
+
+    #[test]
+    fn reconcile_plans_missing_ublk_volume_start() {
+        let report =
+            reconcile_volume_fixture(observed_volume_fixture(ObservedVolumeState::Missing));
+        assert!(!report.converged);
+        assert!(report.blockers.is_empty());
+        assert_eq!(report.volume_changes.len(), 1);
+        assert_eq!(report.volume_changes[0].resource, "volume_runtime");
+        assert!(report.volume_changes[0].reason.contains("missing"));
+        assert!(!report.volume_changes[0].applied);
+    }
+
+    #[test]
+    fn reconcile_plans_quiesced_ublk_volume_recovery() {
+        let report =
+            reconcile_volume_fixture(observed_volume_fixture(ObservedVolumeState::Quiesced));
+        assert!(!report.converged);
+        assert!(report.blockers.is_empty());
+        assert_eq!(report.volume_changes.len(), 1);
+        assert!(report.volume_changes[0].reason.contains("QUIESCED"));
+    }
+
+    #[test]
+    fn reconcile_accepts_systemd_owned_live_ublk_volume() {
+        let report = reconcile_volume_fixture(observed_volume_fixture(ObservedVolumeState::Live));
+        assert!(report.converged);
+        assert!(report.blockers.is_empty());
+        assert!(report.volume_changes.is_empty());
+    }
+
+    #[test]
+    fn reconcile_blocks_live_ublk_volume_without_systemd_owner() {
+        let mut observed = observed_volume_fixture(ObservedVolumeState::Live);
+        observed.active_state = "failed".to_owned();
+        observed.sub_state = "failed".to_owned();
+        observed.main_pid = 0;
+        let report = reconcile_volume_fixture(observed);
+        assert!(!report.converged);
+        assert_eq!(report.blockers.len(), 1);
+        assert!(report.blockers[0].contains("not owned"));
     }
 
     fn observed_fixture(tenant_id: u32) -> Vec<ObservedVm> {
@@ -1968,6 +2501,19 @@ mod tests {
     }
 
     #[test]
+    fn desired_state_rejects_duplicate_volume_identity() {
+        let mut desired = desired_fixture();
+        desired.volumes = vec![desired_volume_fixture(), desired_volume_fixture()];
+        assert!(validate_desired_state(&desired).is_err());
+
+        desired.volumes[1].volume_id = "data-volume".to_owned();
+        assert!(validate_desired_state(&desired).is_err());
+
+        desired.volumes[1].device_id = 1;
+        assert!(validate_desired_state(&desired).is_ok());
+    }
+
+    #[test]
     fn desired_state_rejects_duplicate_network_identity() {
         let mut desired = desired_fixture();
         desired.vms.push(DesiredVm {
@@ -2010,6 +2556,7 @@ mod tests {
         let written: DesiredState =
             serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
         assert_eq!(written.vms.len(), 1);
+        assert!(written.volumes.is_empty());
 
         std::fs::write(&source, b"not-json").unwrap();
         let before = std::fs::read(&output).unwrap();
