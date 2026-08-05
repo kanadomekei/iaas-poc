@@ -89,12 +89,12 @@ sudo ./target/release/vmswitch agent \
 - `nix develop` による再現可能なビルド環境 (clang 18.1.8 / libbpf 1.7.0 / cargo 1.97 / bpftool 7.7.0)
 - eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 5 マップ / 535 命令スロット)
 - BTF の生成確認 (`.maps` DATASEC に pinning 付き 5 マップ、`struct vm_meta` 24 バイト、`struct remote_meta` 8 バイト)
-- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 17 件
+- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 19 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
-- Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **20項目すべて通過**
+- Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **22項目すべて通過**
 - IPv4/ARPアンチスプーフィング、ローカル/リモートのテナント分離、SG、VXLAN往復、MTU 1450、誤VNI、未登録宛先、偽装VTEPをカウンタで確認
-- systemd transient serviceとして2台の実VMを起動し、agentによるmissing VMのTAP・eBPF・SG・systemd起動、状態復元、同一tenant間のlocal redirect、systemd再起動、1台停止中も別VMのtenant driftを修復できる障害分離、SSH、host↔VM通信、guest内からのIP偽装dropを確認
+- systemd transient serviceとして2台の実VMを起動し、agentによるmissing VMのTAP・eBPF・SG・systemd起動、稼働VMのSG追加・削除、状態復元、同一tenant間のlocal redirect、systemd再起動、1台停止中も別VMのtenant driftを修復できる障害分離、SSH、host↔VM通信、guest内からのIP偽装dropを確認
 
 ### 未検証
 
@@ -125,10 +125,12 @@ sudo ./scripts/stop-cloud-hypervisor.sh vm001
 起動側は`--scope`ではなくtransient serviceを使用する。`--service-type=exec`により、
 Cloud Hypervisorの`execve()`成功後にだけ起動成功を返す。
 
-`desired.json`はそのノード上の完全な期待VM一覧として扱う。稼働VMやTAPが欠けている場合、
-reconcileは勝手に作成・削除せずblocking driftとして報告する。現在自動修復するのは、
-既存TAPに対する`vm_by_ifindex`と`ifindex_by_ip`の登録だけである。複数VMでマップやL2 identityが
-衝突しないよう、VM ID、dataplane ID、TAP、IPv4、MACは期待状態の検証時に一意性を強制する。
+`desired.json`はそのノード上の完全な期待VM一覧として扱う。`launch`のないVMや所有権を確認できない
+リソースは勝手に作成・削除せずblocking driftとして報告する。既存TAPに対する`vm_by_ifindex`と
+`ifindex_by_ip`の登録に加え、稼働VMの`egress_allow`も追加・削除の両方向へ収束させる。
+Allow-listは削除を先に適用して途中失敗時もfail-closedに保ち、desiredにないVMのルールには触れない。
+複数VMでmap keyやL2 identityが衝突しないよう、VM ID、dataplane ID、TAP、IPv4、MACは期待状態の
+検証時に一意性を強制する。
 
 既存のfirmware・disk・bridgeからmissing VMを起動する場合は、そのVMに`launch`を明示する:
 

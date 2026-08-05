@@ -61,6 +61,30 @@ struct SgKeyBody {
 }
 unsafe impl Pod for SgKeyBody {}
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct SgRule {
+    prefix_len: u32,
+    addr: Ipv4Addr,
+}
+
+impl SgRule {
+    fn cidr(self) -> String {
+        format!("{}/{}", self.addr, self.prefix_len)
+    }
+
+    fn key(self, vm_id: u32) -> LpmKey<SgKeyBody> {
+        LpmKey::new(
+            32 + self.prefix_len,
+            SgKeyBody {
+                vm_id,
+                addr: u32::from_ne_bytes(self.addr.octets()),
+            },
+        )
+    }
+}
+
+type ObservedSgPolicies = std::collections::BTreeMap<u32, std::collections::BTreeSet<SgRule>>;
+
 const STAT_NAMES: &[&str] = &[
     "rx_from_vm",
     "drop_spoof_mac",
@@ -786,10 +810,66 @@ fn remove_vm_sg(vm_id: u32, cidrs: &[String]) -> Result<()> {
     let map = Map::LpmTrie(pinned_map_data("sg_allow")?);
     let mut trie: LpmTrie<MapData, SgKeyBody, u8> = LpmTrie::try_from(map)?;
     for cidr in cidrs {
-        let key = parse_sg_key(vm_id, cidr)?;
+        let key = parse_sg_rule(cidr)?.key(vm_id);
         let _ = trie.remove(&key);
     }
     Ok(())
+}
+
+fn observe_sg_policies() -> Result<ObservedSgPolicies> {
+    let map = Map::LpmTrie(pinned_map_data("sg_allow")?);
+    let trie: LpmTrie<MapData, SgKeyBody, u8> = LpmTrie::try_from(map)?;
+    let mut policies = ObservedSgPolicies::new();
+    for key in trie.keys() {
+        let key = key.context("iterate sg_allow keys")?;
+        let total_prefix_len = key.prefix_len();
+        if !(32..=64).contains(&total_prefix_len) {
+            return Err(anyhow!(
+                "invalid sg_allow prefix length {total_prefix_len}; expected 32..=64"
+            ));
+        }
+        let data = key.data();
+        policies.entry(data.vm_id).or_default().insert(SgRule {
+            prefix_len: total_prefix_len - 32,
+            addr: Ipv4Addr::from(data.addr.to_ne_bytes()),
+        });
+    }
+    Ok(policies)
+}
+
+fn desired_sg_rules(vm: &DesiredVm) -> Result<std::collections::BTreeSet<SgRule>> {
+    vm.egress_allow
+        .iter()
+        .map(|cidr| parse_sg_rule(cidr))
+        .collect()
+}
+
+fn apply_sg_diff(vm_id: u32, additions: &[SgRule], removals: &[SgRule]) -> Result<()> {
+    let map = Map::LpmTrie(pinned_map_data("sg_allow")?);
+    let mut trie: LpmTrie<MapData, SgKeyBody, u8> = LpmTrie::try_from(map)?;
+
+    // Allow-list更新は、途中失敗時にも許可を広げないよう削除を先に行う。
+    for rule in removals {
+        trie.remove(&rule.key(vm_id))?;
+    }
+    for rule in additions {
+        trie.insert(&rule.key(vm_id), 1u8, 0)?;
+    }
+    Ok(())
+}
+
+fn format_sg_diff(additions: &[SgRule], removals: &[SgRule]) -> String {
+    let additions = additions
+        .iter()
+        .map(|rule| rule.cidr())
+        .collect::<Vec<_>>()
+        .join(",");
+    let removals = removals
+        .iter()
+        .map(|rule| rule.cidr())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("add=[{additions}] remove=[{removals}]")
 }
 
 fn launch_vm(vm: &DesiredVm) -> Result<()> {
@@ -902,7 +982,12 @@ fn bpf_registration_matches(desired: &DesiredVm, actual: &ObservedBpfVm) -> Resu
         && parse_mac(&actual.mac)? == parse_mac(&desired.mac)?)
 }
 
-fn reconcile(desired: &DesiredState, observed: &[ObservedVm], apply: bool) -> ReconcileReport {
+fn reconcile(
+    desired: &DesiredState,
+    observed: &[ObservedVm],
+    observed_sg: &ObservedSgPolicies,
+    apply: bool,
+) -> ReconcileReport {
     let mut changes = Vec::new();
     let mut blockers = Vec::new();
     let mut awaiting_observation = false;
@@ -1011,6 +1096,33 @@ fn reconcile(desired: &DesiredState, observed: &[ObservedVm], apply: bool) -> Re
                 applied,
             });
         }
+
+        let desired_rules = desired_sg_rules(expected).expect("validated desired SG rules");
+        let actual_rules = observed_sg
+            .get(&expected.dataplane_vm_id)
+            .cloned()
+            .unwrap_or_default();
+        let additions: Vec<_> = desired_rules.difference(&actual_rules).copied().collect();
+        let removals: Vec<_> = actual_rules.difference(&desired_rules).copied().collect();
+        if !additions.is_empty() || !removals.is_empty() {
+            let mut applied = false;
+            if apply && blockers.len() == blocker_count {
+                match apply_sg_diff(expected.dataplane_vm_id, &additions, &removals) {
+                    Ok(()) => applied = true,
+                    Err(error) => blockers.push(format!(
+                        "failed to repair VM {} egress policy: {error:#}",
+                        expected.vm_id
+                    )),
+                }
+            }
+            changes.push(ReconcileChange {
+                vm_id: expected.vm_id.clone(),
+                resource: "egress_policy",
+                tap: expected.tap.clone(),
+                reason: format_sg_diff(&additions, &removals),
+                applied,
+            });
+        }
     }
 
     let converged =
@@ -1035,7 +1147,8 @@ fn load_desired_state(desired_path: &std::path::Path) -> Result<DesiredState> {
 fn reconcile_from_path(desired_path: &std::path::Path, apply: bool) -> Result<ReconcileReport> {
     let desired = load_desired_state(desired_path)?;
     let observed = observe_vms()?;
-    Ok(reconcile(&desired, &observed, apply))
+    let observed_sg = observe_sg_policies()?;
+    Ok(reconcile(&desired, &observed, &observed_sg, apply))
 }
 
 fn cmd_reconcile(desired_path: &std::path::Path, apply: bool, json: bool) -> Result<()> {
@@ -1367,7 +1480,7 @@ fn cmd_allow(vm_id: u32, cidr: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_sg_key(vm_id: u32, cidr: &str) -> Result<LpmKey<SgKeyBody>> {
+fn parse_sg_rule(cidr: &str) -> Result<SgRule> {
     let (addr, prefix) = cidr
         .split_once('/')
         .ok_or_else(|| anyhow!("cidr must be A.B.C.D/len"))?;
@@ -1377,14 +1490,14 @@ fn parse_sg_key(vm_id: u32, cidr: &str) -> Result<LpmKey<SgKeyBody>> {
         return Err(anyhow!("prefix must be <= 32"));
     }
 
-    // prefixlen は vm_id(32bit) + CIDR プレフィックス長
-    Ok(LpmKey::new(
-        32 + prefix,
-        SgKeyBody {
-            vm_id,
-            addr: u32::from_ne_bytes(addr.octets()),
-        },
-    ))
+    Ok(SgRule {
+        prefix_len: prefix,
+        addr,
+    })
+}
+
+fn parse_sg_key(vm_id: u32, cidr: &str) -> Result<LpmKey<SgKeyBody>> {
+    Ok(parse_sg_rule(cidr)?.key(vm_id))
 }
 
 fn allow_vm(vm_id: u32, cidr: &str) -> Result<()> {
@@ -1577,7 +1690,12 @@ mod tests {
 
     #[test]
     fn reconcile_reports_converged_state() {
-        let report = reconcile(&desired_fixture(), &observed_fixture(7), false);
+        let report = reconcile(
+            &desired_fixture(),
+            &observed_fixture(7),
+            &ObservedSgPolicies::new(),
+            false,
+        );
         assert!(report.converged);
         assert!(report.changes.is_empty());
         assert!(report.blockers.is_empty());
@@ -1585,7 +1703,12 @@ mod tests {
 
     #[test]
     fn reconcile_plans_repairable_bpf_drift() {
-        let report = reconcile(&desired_fixture(), &observed_fixture(99), false);
+        let report = reconcile(
+            &desired_fixture(),
+            &observed_fixture(99),
+            &ObservedSgPolicies::new(),
+            false,
+        );
         assert!(!report.converged);
         assert_eq!(report.changes.len(), 1);
         assert!(!report.changes[0].applied);
@@ -1595,7 +1718,7 @@ mod tests {
 
     #[test]
     fn reconcile_blocks_when_expected_vm_is_missing() {
-        let report = reconcile(&desired_fixture(), &[], false);
+        let report = reconcile(&desired_fixture(), &[], &ObservedSgPolicies::new(), false);
         assert!(!report.converged);
         assert!(report.changes.is_empty());
         assert_eq!(report.blockers.len(), 1);
@@ -1617,7 +1740,7 @@ mod tests {
         });
         assert!(validate_desired_state(&desired).is_ok());
 
-        let report = reconcile(&desired, &[], false);
+        let report = reconcile(&desired, &[], &ObservedSgPolicies::new(), false);
         assert!(!report.converged);
         assert!(report.blockers.is_empty());
         assert_eq!(report.changes.len(), 1);
@@ -1642,13 +1765,61 @@ mod tests {
             },
         );
 
-        let report = reconcile(&desired, &observed_fixture(99), false);
+        let report = reconcile(
+            &desired,
+            &observed_fixture(99),
+            &ObservedSgPolicies::new(),
+            false,
+        );
         assert!(!report.converged);
         assert_eq!(report.blockers.len(), 1);
         assert!(report.blockers[0].contains("vm002"));
         assert_eq!(report.changes.len(), 1);
         assert_eq!(report.changes[0].vm_id, "vm001");
         assert!(report.changes[0].reason.contains("tenant=99"));
+    }
+
+    #[test]
+    fn reconcile_plans_missing_egress_rule() {
+        let mut desired = desired_fixture();
+        desired.vms[0].egress_allow = vec!["172.30.0.1/32".to_owned()];
+
+        let report = reconcile(
+            &desired,
+            &observed_fixture(7),
+            &ObservedSgPolicies::new(),
+            false,
+        );
+
+        assert!(!report.converged);
+        assert!(report.blockers.is_empty());
+        assert_eq!(report.changes.len(), 1);
+        assert_eq!(report.changes[0].resource, "egress_policy");
+        assert_eq!(report.changes[0].reason, "add=[172.30.0.1/32] remove=[]");
+        assert!(!report.changes[0].applied);
+    }
+
+    #[test]
+    fn reconcile_plans_stale_egress_rule_removal() {
+        let mut observed_sg = ObservedSgPolicies::new();
+        observed_sg
+            .entry(1)
+            .or_default()
+            .insert(parse_sg_rule("10.0.0.0/8").unwrap());
+
+        let report = reconcile(
+            &desired_fixture(),
+            &observed_fixture(7),
+            &observed_sg,
+            false,
+        );
+
+        assert!(!report.converged);
+        assert!(report.blockers.is_empty());
+        assert_eq!(report.changes.len(), 1);
+        assert_eq!(report.changes[0].resource, "egress_policy");
+        assert_eq!(report.changes[0].reason, "add=[] remove=[10.0.0.0/8]");
+        assert!(!report.changes[0].applied);
     }
 
     #[test]
