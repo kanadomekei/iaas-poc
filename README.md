@@ -101,7 +101,7 @@ sudo ./target/release/vmswitch agent \
 - Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 50 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
-- Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **24項目すべて通過**
+- Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **28項目すべて通過**
 - raw templateからのatomicなvolume backing作成、desired volumeのmissing起動・QUIESCED復旧と、ublk diskを接続したCloud HypervisorのRunning・データ保持を確認
 - logical sector 512のdesired ublk volumeをroot diskとしてUbuntu Nobleを起動し、cloud-init完了を確認
 - 稼働中Ubuntuのrublk serverを3回連続でSIGKILLし、各回QUIESCEDからreconcileで復旧後にguestのfsync付きroot disk I/O再開を確認（SIGKILLからheartbeat再開まで最大2498ms）
@@ -231,7 +231,8 @@ description・slice・プロセス引数と所有権メタデータが一致す�
 SG、BPF map登録、TAP、API socket、所有権メタデータの順に片付ける。途中でAgentが停止しても
 所有権メタデータをcheckpointとして次周期にcleanupを再開できる。所有権を確認できない既存VMや、
 identityが一致しないTAPは自動停止・削除しない。VMのdiskファイルやvolume dataはこの処理では
-削除しない。
+削除しない。`/run/iaas`はsystemdの`RuntimeDirectoryPreserve=yes`でAgentの停止・再起動を越えて
+保持し、マシン再起動時にのみ破棄される。
 
 `write-desired`は起動前提となる実行ファイル・firmware・disk・bridgeの存在も確認する。agentは
 missing unitに対しTAP作成、bridge接続、eBPF attach/VM・SG登録、transient service起動を行う。
