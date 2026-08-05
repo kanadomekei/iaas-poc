@@ -220,7 +220,8 @@ cat >"$DESIRED_SOURCE" <<EOF
       "tenant_id": $TENANT,
       "ipv4": "$VM_IP",
       "mac": "$VM_MAC",
-      "tap": "$TAP"
+      "tap": "$TAP",
+      "egress_allow": ["$HOST_IP/32"]
     },
     {
       "vm_id": "vm002",
@@ -411,6 +412,59 @@ else
 fi
 after=$(counter pass_uplink)
 assert_increased "SG許可通信でpass_uplink" "$before" "$after"
+
+info "T2b: 常駐agentが稼働VMのSG追加・削除を自動修復"
+before=$(counter drop_sg)
+"${SSH[@]}" \
+  "nohup sh -c 'sleep 2; ping -c2 -W1 $HOST_IP' >/dev/null 2>&1 </dev/null &"
+jq \
+  '(.vms[] | select(.vm_id == "vm001") | .egress_allow) = ["172.30.0.254/32"]' \
+  "$DESIRED_SOURCE" >"$RUN_DIR/desired-sg-deny.json"
+"$BIN" write-desired \
+  --from "$RUN_DIR/desired-sg-deny.json" \
+  --out "$DESIRED_STATE" >/dev/null
+sg_replaced=false
+for _ in $(seq 1 50); do
+  after=$(counter drop_sg)
+  if [ "$after" -gt "$before" ]; then
+    sg_replaced=true
+    break
+  fi
+  sleep 0.1
+done
+AGENT_JOURNAL=$(journalctl -u "$AGENT_UNIT" --no-pager -o cat)
+if [ "$sg_replaced" = true ] \
+  && jq -Rse \
+    '[splits("\\n") | fromjson?]
+     | any(.[];
+         .report != null
+         and any(.report.changes[]?;
+           .vm_id == "vm001"
+           and .resource == "egress_policy"
+           and .applied
+           and (.reason | contains("add=[172.30.0.254/32]"))
+           and (.reason | contains("remove=[172.30.0.1/32]"))))' \
+    <<<"$AGENT_JOURNAL" >/dev/null; then
+  ok "desired更新でSG許可を置換し、古い宛先を遮断した"
+else
+  ng "常駐agentがSG許可の追加・削除を適用できない"
+  echo "$AGENT_JOURNAL"
+fi
+
+"$BIN" write-desired --from "$DESIRED_SOURCE" --out "$DESIRED_STATE" >/dev/null
+sg_restored=false
+for _ in $(seq 1 50); do
+  if "${SSH[@]}" ping -c1 -W1 -q "$HOST_IP" >/dev/null 2>&1; then
+    sg_restored=true
+    break
+  fi
+  sleep 0.1
+done
+if [ "$sg_restored" = true ]; then
+  ok "desired更新でSG許可を再追加し、agent再起動なしで疎通を復元した"
+else
+  ng "常駐agentがSG許可を復元できない"
+fi
 
 info "T3: 実VMからのIP spoofingをdrop"
 before=$(counter drop_spoof_ip)

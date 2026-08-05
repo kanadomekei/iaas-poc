@@ -262,8 +262,10 @@ RBDとの照合はストレージ実装時に追加する。これがあれば�
 
 `vmswitch reconcile --desired desired.json [--apply]`は完全な期待VM一覧と観測結果を比較する。
 稼働VM/API/TAPの欠落や余分なVMはblocking driftとして人間または上位制御プレーンへ返し、
-既存TAPのeBPF登録だけを安全な収束対象として自動修復する。VM ID、dataplane ID、TAP、IPv4、
-MACの重複は期待状態の検証時に拒否し、複数VM間のmap keyとL2 identityの衝突を防ぐ。
+既存TAPのeBPF登録と稼働VMのegress allow-listを安全な収束対象として自動修復する。SGは
+`sg_allow`の全keyを観測し、desired VMごとに不足CIDRを追加、余分なCIDRを削除する。削除を先に
+適用して途中失敗時もfail-closedに保ち、desiredにないVMのSGには触れない。VM ID、dataplane ID、
+TAP、IPv4、MACの重複は期待状態の検証時に拒否し、複数VM間のmap keyとL2 identityの衝突を防ぐ。
 
 VMがmissingで`launch`が明示されている場合だけ、既存firmware/disk/bridgeを前提に、TAP作成、
 bridge接続、eBPF attach、VM・SG登録、transient service起動を順に適用する。起動前の失敗では
@@ -342,7 +344,7 @@ systemd/vmswitch-agent.service hardening済みnode agent unit
 scripts/install-node-agent.sh binaryとunitの導入（稼働中binaryもatomicに更新）
 test/netns-test.sh     実機検証ハーネス（要 root、12項目を自動判定）
 test/vxlan-e2e-test.sh 3コンテナで2ホスト + 偽装VTEPを再現（8項目）
-test/cloud-hypervisor-tap-test.sh 2台の実Ubuntu VM + eBPF + systemd agent（20項目）
+test/cloud-hypervisor-tap-test.sh 2台の実Ubuntu VM + eBPF + systemd agent（22項目）
 ```
 
 ### 実装済みの分離
