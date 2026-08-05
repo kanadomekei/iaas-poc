@@ -264,6 +264,12 @@ RBDとの照合はストレージ実装時に追加する。これがあれば�
 稼働VM/API/TAPの欠落や余分なVMはblocking driftとして人間または上位制御プレーンへ返し、
 既存TAPのeBPF登録だけを安全な収束対象として自動修復する。
 
+`vmswitch agent --desired /run/iaas/desired.json`はこの観測・修復を一定間隔で繰り返す。
+期待状態は周期ごとに読み直し、個々の周期が失敗してもプロセスを終了しないレベルトリガ型である。
+上位制御プレーンは`vmswitch write-desired`を使い、JSON検証後に同一filesystem上で`fsync`と
+atomic renameを行う。これによりagentが部分書き込みを読むことを避け、更新失敗時には直前の
+正常な期待状態を維持する。
+
 ### ③ ID 体系
 
 後から変えられない。**同じ ID で串刺しにする**と `observe()` が書きやすい。
@@ -322,7 +328,7 @@ src/main.rs            ローダ + 制御プレーン（Rust, aya 0.13）
 build.rs               clang -target bpf → llvm-strip -g を cargo から自動実行
 test/netns-test.sh     実機検証ハーネス（要 root、12項目を自動判定）
 test/vxlan-e2e-test.sh 3コンテナで2ホスト + 偽装VTEPを再現（8項目）
-test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + 状態復元/reconcile（13項目）
+test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + 常駐agent（14項目）
 ```
 
 ### 実装済みの分離
@@ -343,8 +349,8 @@ test/cloud-hypervisor-tap-test.sh 実Ubuntu VM + TAP + eBPF + 状態復元/recon
   未登録宛先、登録元と異なるVTEPのdrop
 - **実VMで確認済み**: Cloud Hypervisor v53.0 + Ubuntu Noble、UEFI/cloud-init、virtio-net/TAP、
   transient serviceへのプロセス分離、起動スクリプト終了後の生存、systemd・`/proc`・API ping・
-  TAP・eBPF mapからの状態復元、tenant driftの検出・修復、host↔VM通信、SG許可、
-  guest内で追加した偽装IPv4のdrop（13項目）
+  TAP・eBPF mapからの状態復元、常駐agentによる後発tenant driftの自動修復、atomicな期待状態更新、
+  host↔VM通信、SG許可、guest内で追加した偽装IPv4のdrop（14項目）
 - **未検証**: 物理ホスト2台、暗号学的ホスト認証、物理NICを含むbridge、Talos、
   複数VM、RBD状態との照合
 
