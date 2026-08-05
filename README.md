@@ -20,6 +20,7 @@ iaas-poc/
 ├── test/cloud-hypervisor-tap-test.sh           # 実VM + TAP 統合テスト
 ├── test/cloud-hypervisor-tap-container-test.sh # 上記を特権コンテナ内で実行
 ├── test/ublk-cloud-hypervisor-test.sh           # desired ublk volume + VMM disk統合テスト
+├── test/ublk-reconcile-test.sh                 # template provisioning + ublk起動・復旧テスト
 ├── test/ublk-ubuntu-boot-test.sh                # desired ublk root disk + Ubuntu boot統合テスト
 ├── test/ublk-ubuntu-recovery-test.sh            # 稼働中Ubuntuのublk障害復旧テスト
 ├── test/ublk-ubuntu-agent-recovery-test.sh      # node agentによるublk自動復旧テスト
@@ -97,7 +98,7 @@ sudo ./target/release/vmswitch agent \
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
 - Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **24項目すべて通過**
-- desired volumeのmissing起動・QUIESCED復旧と、ublk diskを接続したCloud HypervisorのRunning・データ保持を確認
+- raw templateからのatomicなvolume backing作成、desired volumeのmissing起動・QUIESCED復旧と、ublk diskを接続したCloud HypervisorのRunning・データ保持を確認
 - logical sector 512のdesired ublk volumeをroot diskとしてUbuntu Nobleを起動し、cloud-init完了を確認
 - 稼働中Ubuntuのrublk serverを3回連続でSIGKILLし、各回QUIESCEDからreconcileで復旧後にguestのfsync付きroot disk I/O再開を確認（SIGKILLからheartbeat再開まで最大2498ms）
 - 250ms周期のnode agent稼働中にUbuntuのrublk serverを3回連続でSIGKILLし、手動操作なしでdeviceのLIVE復帰とguestのfsync付きI/O再開を確認（最大1505ms）
@@ -155,6 +156,7 @@ userspace server障害後の`QUIESCED`なら`rublk recover`を`Type=forking`の�
       "device_id": 0,
       "rublk": "/home/kanadome/.cargo/bin/rublk",
       "backing_file": "/var/lib/iaas-poc/volumes/vm002.raw",
+      "source_template": "/var/lib/iaas-poc/templates/ubuntu-noble.raw",
       "logical_block_size": 512,
       "buffered_io": false
     }
@@ -162,6 +164,12 @@ userspace server障害後の`QUIESCED`なら`rublk recover`を`Type=forking`の�
   "vms": []
 }
 ```
+
+`source_template`は省略可能。`backing_file`が存在せず`source_template`が指定されている場合、
+reconcileは同じdirectoryの一時ファイルへ`cp --reflink=auto --sparse=always`で作成し、データを
+`fsync`してからhard linkで公開する。reflink対応filesystemではCoW clone、非対応filesystemでは
+sparse copyにフォールバックする。既存の`backing_file`は上書きしない。backing作成とublk起動は
+別々のreconcile周期で行い、古い観測結果との競合を避ける。
 
 `logical_block_size`は省略可能で、指定時は`512`、`1024`、`2048`、`4096`のいずれかにする。
 既存のクラウドイメージは一般に512-byte sector前提なので、ublkからOS diskとして公開する場合は
