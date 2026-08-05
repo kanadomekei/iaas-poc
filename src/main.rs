@@ -328,6 +328,9 @@ struct ObservedTap {
     ifindex: Option<u32>,
     operstate: Option<String>,
     bpf_vm: Option<ObservedBpfVm>,
+    tc_from_vm_attached: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tc_observation_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -457,11 +460,39 @@ fn observed_bpf_vm(meta: VmMeta) -> ObservedBpfVm {
     }
 }
 
+fn parse_tc_from_vm_attached(output: &str) -> Result<bool> {
+    let filters: serde_json::Value =
+        serde_json::from_str(output).context("parse tc filter JSON")?;
+    let filters = filters
+        .as_array()
+        .ok_or_else(|| anyhow!("tc filter JSON must be an array"))?;
+    Ok(filters.iter().any(|filter| {
+        filter
+            .pointer("/options/bpf_name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| name == "from_vm")
+            || filter
+                .pointer("/options/prog/name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| name == "from_vm")
+    }))
+}
+
+fn tc_from_vm_attached(dev: &str) -> Result<bool> {
+    let mut command = Command::new("tc");
+    command.args(["-j", "filter", "show", "dev", dev, "ingress"]);
+    parse_tc_from_vm_attached(&command_stdout(
+        command,
+        &format!("observe TC ingress on {dev}"),
+    )?)
+}
+
 fn observe_tap(
     name: String,
     vm_by_ifindex: Option<&BpfHashMap<MapData, u32, VmMeta>>,
 ) -> ObservedTap {
     let base = PathBuf::from("/sys/class/net").join(&name);
+    let exists = base.exists();
     let ifindex = std::fs::read_to_string(base.join("ifindex"))
         .ok()
         .and_then(|value| value.trim().parse().ok());
@@ -470,13 +501,23 @@ fn observe_tap(
             .and_then(|map| map.get(&index, 0).ok())
             .map(observed_bpf_vm)
     });
+    let (tc_from_vm_attached, tc_observation_error) = if exists {
+        match tc_from_vm_attached(&name) {
+            Ok(attached) => (Some(attached), None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        }
+    } else {
+        (None, None)
+    };
     ObservedTap {
-        exists: base.exists(),
+        exists,
         ifindex,
         operstate: std::fs::read_to_string(base.join("operstate"))
             .ok()
             .map(|value| value.trim().to_owned()),
         bpf_vm,
+        tc_from_vm_attached,
+        tc_observation_error,
         name,
     }
 }
@@ -554,11 +595,24 @@ fn observe_vms() -> Result<Vec<ObservedVm>> {
         for tap in &taps {
             if !tap.exists {
                 issues.push(format!("TAP {} does not exist", tap.name));
-            } else if tap.bpf_vm.is_none() {
-                issues.push(format!(
-                    "TAP {} is not registered in vm_by_ifindex",
-                    tap.name
-                ));
+            } else {
+                if tap.bpf_vm.is_none() {
+                    issues.push(format!(
+                        "TAP {} is not registered in vm_by_ifindex",
+                        tap.name
+                    ));
+                }
+                if let Some(error) = &tap.tc_observation_error {
+                    issues.push(format!(
+                        "could not observe from_vm on TAP {}: {error}",
+                        tap.name
+                    ));
+                } else if tap.tc_from_vm_attached == Some(false) {
+                    issues.push(format!(
+                        "TAP {} has no from_vm program on TC ingress",
+                        tap.name
+                    ));
+                }
             }
         }
 
@@ -787,6 +841,22 @@ fn run_checked(mut command: Command, description: &str) -> Result<()> {
     Ok(())
 }
 
+fn attach_from_vm(dev: &str) -> Result<()> {
+    // cmd_attachはlegacy TC filterを永続化するためEbpfをforgetする。常駐agent内で
+    // 直接呼ぶとFDを修復ごとに保持するので、短命な子プロセスへ分離する。
+    let executable = std::env::current_exe().context("resolve vmswitch executable")?;
+    let mut command = Command::new(executable);
+    command.args(["attach", "--dev", dev]);
+    run_checked(command, &format!("attach eBPF to {dev}"))
+}
+
+fn ensure_from_vm_attached(dev: &str) -> Result<()> {
+    if tc_from_vm_attached(dev)? {
+        return Ok(());
+    }
+    attach_from_vm(dev)
+}
+
 fn delete_tap(tap: &str) -> Result<()> {
     let mut command = Command::new("ip");
     command.args(["link", "del", tap]);
@@ -899,12 +969,7 @@ fn launch_vm(vm: &DesiredVm) -> Result<()> {
         up.args(["link", "set", &vm.tap, "up"]);
         run_checked(up, &format!("set TAP {} up", vm.tap))?;
 
-        // cmd_attachはlegacy TC filterを永続化するためEbpfをforgetする。常駐agent内で
-        // 直接呼ぶとFDをVM起動ごとに保持するので、短命な子プロセスへ分離する。
-        let executable = std::env::current_exe().context("resolve vmswitch executable")?;
-        let mut attach = Command::new(executable);
-        attach.args(["attach", "--dev", &vm.tap]);
-        run_checked(attach, &format!("attach eBPF to {}", vm.tap))?;
+        attach_from_vm(&vm.tap)?;
         let ifindex = register_vm(&vm.tap, vm.dataplane_vm_id, vm.tenant_id, vm.ipv4, &vm.mac)?;
         registered_ifindex = Some(ifindex);
         for cidr in &vm.egress_allow {
@@ -1095,6 +1160,37 @@ fn reconcile(
                 reason,
                 applied,
             });
+        }
+
+        match tap.tc_from_vm_attached {
+            None => blockers.push(format!(
+                "VM {} could not determine whether from_vm is attached to TAP {}: {}",
+                expected.vm_id,
+                expected.tap,
+                tap.tc_observation_error
+                    .as_deref()
+                    .unwrap_or("TC observation unavailable")
+            )),
+            Some(false) => {
+                let mut applied = false;
+                if apply && blockers.len() == blocker_count {
+                    match ensure_from_vm_attached(&expected.tap) {
+                        Ok(()) => applied = true,
+                        Err(error) => blockers.push(format!(
+                            "failed to repair VM {} TC attachment: {error:#}",
+                            expected.vm_id
+                        )),
+                    }
+                }
+                changes.push(ReconcileChange {
+                    vm_id: expected.vm_id.clone(),
+                    resource: "tc_attachment",
+                    tap: expected.tap.clone(),
+                    reason: "from_vm is not attached to TAP ingress".to_owned(),
+                    applied,
+                });
+            }
+            Some(true) => {}
         }
 
         let desired_rules = desired_sg_rules(expected).expect("validated desired SG rules");
@@ -1633,6 +1729,14 @@ mod tests {
     }
 
     #[test]
+    fn parses_tc_from_vm_attachment() {
+        let filters = r#"[{"protocol":"all","pref":49152,"kind":"bpf","chain":0},{"protocol":"all","pref":49152,"kind":"bpf","chain":0,"options":{"handle":"0x1","bpf_name":"from_vm","direct-action":true,"prog":{"id":42,"name":"from_vm"}}}]"#;
+        assert!(parse_tc_from_vm_attached(filters).unwrap());
+        assert!(!parse_tc_from_vm_attached("[]").unwrap());
+        assert!(parse_tc_from_vm_attached("{}").is_err());
+    }
+
+    #[test]
     fn renders_pinned_vm_metadata() {
         let observed = observed_bpf_vm(VmMeta {
             vm_id: 1,
@@ -1683,6 +1787,8 @@ mod tests {
                     ipv4: Ipv4Addr::new(172, 30, 0, 11),
                     mac: "52:54:00:00:00:11".to_owned(),
                 }),
+                tc_from_vm_attached: Some(true),
+                tc_observation_error: None,
             }],
             issues: Vec::new(),
         }]
@@ -1714,6 +1820,29 @@ mod tests {
         assert!(!report.changes[0].applied);
         assert!(report.blockers.is_empty());
         assert!(report.changes[0].reason.contains("tenant=99"));
+    }
+
+    #[test]
+    fn reconcile_plans_missing_tc_attachment() {
+        let mut observed = observed_fixture(7);
+        observed[0].taps[0].tc_from_vm_attached = Some(false);
+
+        let report = reconcile(
+            &desired_fixture(),
+            &observed,
+            &ObservedSgPolicies::new(),
+            false,
+        );
+
+        assert!(!report.converged);
+        assert!(report.blockers.is_empty());
+        assert_eq!(report.changes.len(), 1);
+        assert_eq!(report.changes[0].resource, "tc_attachment");
+        assert_eq!(
+            report.changes[0].reason,
+            "from_vm is not attached to TAP ingress"
+        );
+        assert!(!report.changes[0].applied);
     }
 
     #[test]
