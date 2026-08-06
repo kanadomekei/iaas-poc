@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::action::ResourceKind;
 use crate::command::{checked, collect_systemd_unit, stdout, systemd_properties};
 use crate::identity::VolumeId;
 use anyhow::{anyhow, Context, Result};
@@ -229,7 +230,7 @@ fn validate_ownership(volume: &DesiredVolume) -> Result<bool> {
 #[derive(Debug, Serialize)]
 pub(crate) struct ReconcileChange {
     pub(crate) volume_id: String,
-    pub(crate) resource: &'static str,
+    pub(crate) resource: ResourceKind,
     pub(crate) device: String,
     pub(crate) reason: String,
     pub(crate) applied: bool,
@@ -908,7 +909,7 @@ fn reconcile_absent(
         }
         report.changes.push(ReconcileChange {
             volume_id: expected.volume_id.to_string(),
-            resource: "volume_runtime",
+            resource: ResourceKind::VolumeRuntime,
             device: actual.device.clone(),
             reason: "desired volume state is absent".to_owned(),
             applied,
@@ -950,7 +951,7 @@ fn reconcile_absent(
     }
     report.changes.push(ReconcileChange {
         volume_id: expected.volume_id.to_string(),
-        resource: "volume_backing",
+        resource: ResourceKind::VolumeBacking,
         device: expected.backing_file.display().to_string(),
         reason: "desired volume state is absent with deletion_policy delete".to_owned(),
         applied,
@@ -1043,7 +1044,7 @@ fn reconcile_observed(
             }
             report.changes.push(ReconcileChange {
                 volume_id: expected.volume_id.to_string(),
-                resource: "volume_backing",
+                resource: ResourceKind::VolumeBacking,
                 device: expected.backing_file.display().to_string(),
                 reason: format!(
                     "backing_file is missing; provision from {}",
@@ -1121,7 +1122,7 @@ fn reconcile_observed(
             }
             report.changes.push(ReconcileChange {
                 volume_id: expected.volume_id.to_string(),
-                resource: "volume_runtime",
+                resource: ResourceKind::VolumeRuntime,
                 device: actual.device.clone(),
                 reason: reason.to_owned(),
                 applied,
@@ -1260,7 +1261,7 @@ mod tests {
         observed.main_pid = 42;
         let report = report(desired, observed);
         assert!(report.blockers.is_empty());
-        assert_eq!(report.changes[0].resource, "volume_runtime");
+        assert_eq!(report.changes[0].resource, ResourceKind::VolumeRuntime);
         assert!(report.changes[0].reason.contains("absent"));
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -1324,7 +1325,7 @@ mod tests {
         let report = report(desired_fixture(), observed_fixture(State::Missing));
         assert!(!report.converged);
         assert!(report.blockers.is_empty());
-        assert_eq!(report.changes[0].resource, "volume_runtime");
+        assert_eq!(report.changes[0].resource, ResourceKind::VolumeRuntime);
         assert!(report.changes[0].reason.contains("missing"));
     }
 
@@ -1361,7 +1362,7 @@ mod tests {
         observed.backing_file_regular = false;
         let report = report(desired, observed);
         assert!(report.blockers.is_empty());
-        assert_eq!(report.changes[0].resource, "volume_backing");
+        assert_eq!(report.changes[0].resource, ResourceKind::VolumeBacking);
     }
 
     #[test]
