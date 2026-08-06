@@ -40,6 +40,13 @@ struct remote_meta {
     __u32 vtep_ipv4;     // network byte order
 };
 
+struct dataplane_config {
+    __u32 schema_version;
+    __u32 vxlan_ifindex;
+    __u32 uplink_ifindex;
+    __u32 flags;
+};
+
 // Ethernet/IPv4 ARP の固定長 payload。struct arphdr の直後に続く可変部も
 // 含めて検証し、ARP payload 内の MAC/IP spoofing を防ぐ。
 struct arp_eth_ipv4 {
@@ -128,9 +135,15 @@ struct {
     __type(value, __u64);
 } stats SEC(".maps");
 
-// ロード時に注入する設定 (vxlan0 の ifindex / uplink の ifindex)
-volatile const __u32 cfg_vxlan_ifindex = 0;
-volatile const __u32 cfg_uplink_ifindex = 0;
+// runtime更新可能なnode-wide dataplane設定。ロード時定数にするとVXLANの
+// 再作成時に全TAP programの再attachが必要になるため、pin済みarrayで共有する。
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __uint(pinning, LIBBPF_PIN_BY_NAME);
+    __type(key, __u32);
+    __type(value, struct dataplane_config);
+} dataplane_config SEC(".maps");
 
 // ---------------------------------------------------------------- 補助
 
@@ -276,7 +289,10 @@ int from_vm(struct __sk_buff *skb)
         }
         // リモート宛先として登録済みなのに VXLAN が未設定なら、外部通信へ
         // フォールバックさせず fail-closed にする。
-        if (!cfg_vxlan_ifindex) {
+        __u32 config_key = 0;
+        struct dataplane_config *config =
+            bpf_map_lookup_elem(&dataplane_config, &config_key);
+        if (!config || config->schema_version != 1 || !config->vxlan_ifindex) {
             bump(ST_DROP_NO_META);
             return TC_ACT_SHOT;
         }
@@ -291,7 +307,7 @@ int from_vm(struct __sk_buff *skb)
             return TC_ACT_SHOT;
 
         bump(ST_ENCAP_REDIRECT);
-        return bpf_redirect(cfg_vxlan_ifindex, 0);
+        return bpf_redirect(config->vxlan_ifindex, 0);
     }
 
     // (3) 外部宛て -> セキュリティグループ検査

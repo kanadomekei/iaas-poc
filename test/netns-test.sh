@@ -87,7 +87,7 @@ else
 fi
 echo "  pinned maps:"
 ls "$PIN" | sed 's/^/    /'
-for map in vm_by_ifindex ifindex_by_ip remote_by_ip sg_allow stats; do
+for map in vm_by_ifindex ifindex_by_ip remote_by_ip sg_allow stats dataplane_config; do
   [ -e "$PIN/$map" ] || { echo "pin された map がありません: $map"; exit 1; }
 done
 
