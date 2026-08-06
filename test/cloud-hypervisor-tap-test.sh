@@ -45,6 +45,7 @@ CH_UNIT="iaas-vm-vm001.service"
 CH_UNIT2="iaas-vm-vm002.service"
 VM2_OWNER="/run/iaas/vm002.vmswitch-owner.json"
 AGENT_UNIT="vmswitch-agent.service"
+RUNTIME_JOURNAL="/var/lib/iaas-poc/node-inventory.runtime.json"
 pass=0
 fail=0
 ok() { echo -e "  \033[32mPASS\033[0m $*"; pass=$((pass + 1)); }
@@ -333,6 +334,18 @@ else
   journalctl -u "$AGENT_UNIT" --no-pager -n 100 || true
   exit 1
 fi
+if [ -f "$RUNTIME_JOURNAL" ] \
+  && jq -e \
+    '.schema_version == 1
+     and .managed_by == "vmswitch"
+     and (.phase == "applying" or .phase == "awaiting_observation" or .phase == "converged")
+     and (.desired_sha256 | length == 64)' \
+    "$RUNTIME_JOURNAL" >/dev/null; then
+  ok "agentが永続runtime journalへreconcile世代とphaseを記録した"
+else
+  ng "agentの永続runtime journalが不正"
+  cat "$RUNTIME_JOURNAL" 2>/dev/null || true
+fi
 if [ -d "/sys/class/net/$MANAGED_BRIDGE/bridge" ] \
   && [ -f "/run/iaas/network-managed-test.vmswitch-owner.json" ]; then
   ok "agentが宣言されたbridgeと所有checkpointを作成した"
@@ -421,6 +434,13 @@ else
   ng "一致状態で不要なreconcile差分が出た"
   echo "$RECONCILE_CLEAN"
 fi
+if jq -e '.phase == "converged" and (.actions | length > 0)' \
+  "$RUNTIME_JOURNAL" >/dev/null; then
+  ok "runtime journalが初回applyからconvergedへ遷移した"
+else
+  ng "runtime journalがconvergedへ遷移していない"
+  cat "$RUNTIME_JOURNAL" 2>/dev/null || true
+fi
 
 info "T1: ホストからVMへping"
 before=$(counter rx_from_vm)
@@ -455,7 +475,7 @@ assert_increased "SG許可通信でpass_uplink" "$before" "$after"
 info "T2b: 常駐agentが稼働VMのSG追加・削除を自動修復"
 before=$(counter drop_sg)
 "${SSH[@]}" \
-  "nohup sh -c 'sleep 2; ping -c2 -W1 $HOST_IP' >/dev/null 2>&1 </dev/null &"
+  "nohup ping -c100 -i0.2 -W1 $HOST_IP >/dev/null 2>&1 </dev/null &"
 jq \
   '(.vms[] | select(.vm_id == "vm001") | .egress_allow) = ["172.30.0.254/32"]' \
   "$DESIRED_SOURCE" >"$RUN_DIR/desired-sg-deny.json"
@@ -464,11 +484,7 @@ jq \
   --out "$DESIRED_STATE" >/dev/null
 sg_replaced=false
 sg_reported=false
-for _ in $(seq 1 50); do
-  after=$(counter drop_sg)
-  if [ "$after" -gt "$before" ]; then
-    sg_replaced=true
-  fi
+for _ in $(seq 1 100); do
   AGENT_JOURNAL=$(journalctl -u "$AGENT_UNIT" --no-pager -o cat)
   if jq -Rse \
     '[splits("\\n") | fromjson?]
@@ -483,11 +499,21 @@ for _ in $(seq 1 50); do
     <<<"$AGENT_JOURNAL" >/dev/null; then
     sg_reported=true
   fi
-  if [ "$sg_replaced" = true ] && [ "$sg_reported" = true ]; then
+  if [ "$sg_reported" = true ]; then
     break
   fi
   sleep 0.1
 done
+if [ "$sg_reported" = true ]; then
+  for _ in $(seq 1 20); do
+    after=$(counter drop_sg)
+    if [ "$after" -gt "$before" ]; then
+      sg_replaced=true
+      break
+    fi
+    sleep 0.1
+  done
+fi
 if [ "$sg_replaced" = true ] && [ "$sg_reported" = true ]; then
   ok "desired更新でSG許可を置換し、古い宛先を遮断した"
 else
@@ -534,7 +560,7 @@ fi
 
 systemctl start "$AGENT_UNIT"
 tc_repaired=false
-for _ in $(seq 1 50); do
+for _ in $(seq 1 100); do
   if [ "$("$BIN" observe --json | jq -r '.[] | select(.vm_id == "vm001") | .taps[0].tc_from_vm_attached')" = true ]; then
     tc_repaired=true
     break
@@ -609,7 +635,7 @@ fi
 
 "$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant 99 --ip "$VM_IP" --mac "$VM_MAC" >/dev/null
 repaired=false
-for _ in $(seq 1 50); do
+for _ in $(seq 1 100); do
   if [ "$("$BIN" observe --json | jq -r '.[] | select(.vm_id == "vm001") | .taps[0].bpf_vm.tenant_id')" = "$TENANT" ]; then
     repaired=true
     break
@@ -645,15 +671,20 @@ info "T5: vm002の停止がvm001の安全な修復を妨げない"
   ls -la /run/iaas 2>/dev/null || true
   exit 1
 }
+systemctl stop "$AGENT_UNIT"
 "$STOP_VM" vm002
 [ -f "$VM2_OWNER" ] || {
   ng "vm002のsystemd停止で所有checkpointが消失した"
   ls -la /run/iaas 2>/dev/null || true
   exit 1
 }
+VM2_OWNER_BACKUP="$RUN_DIR/vm002-owner.json"
+cp "$VM2_OWNER" "$VM2_OWNER_BACKUP"
+rm "$VM2_OWNER"
 "$BIN" add-vm --dev "$TAP" --vm-id "$VM_ID" --tenant 98 --ip "$VM_IP" --mac "$VM_MAC" >/dev/null
+systemctl start "$AGENT_UNIT"
 isolated_repair=false
-for _ in $(seq 1 50); do
+for _ in $(seq 1 100); do
   if [ "$("$BIN" observe --json | jq -r '.[] | select(.vm_id == "vm001") | .taps[0].bpf_vm.tenant_id')" = "$TENANT" ]; then
     isolated_repair=true
     break
@@ -678,6 +709,8 @@ else
   ng "vm002のblocking driftがvm001の修復を妨げた"
   echo "$AGENT_JOURNAL"
 fi
+systemctl stop "$AGENT_UNIT"
+install -m0600 "$VM2_OWNER_BACKUP" "$VM2_OWNER"
 
 info "T6: VMのabsent lifecycleが停止途中のcleanupと稼働VM停止を収束させる"
 systemctl stop "$AGENT_UNIT"

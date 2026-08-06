@@ -357,6 +357,11 @@ eBPF map、transient unitが消えても、永続desiredとnode inventoryを照�
 できる。inventoryはdesiredの代替ではなく安全確認用なので、desiredが欠落・破損した場合は復旧を
 推測せず停止する。
 
+同じdirectoryの`node-inventory.runtime.json`は、desired SHA-256、復旧試行回数、`applying`・
+`awaiting_observation`・`converged`・`blocked` phase、typed action graph、blockerを2相で記録する。
+resource操作前に`applying`をatomic公開し、プロセス停止で残った場合は次回をrecovery attemptとして扱う。
+同じdesired世代で結果が変わらないAgent周期は書き換えないため、定常時に永続diskをfsyncし続けない。
+
 本番ホストへnode agentを導入する場合:
 
 ```bash
