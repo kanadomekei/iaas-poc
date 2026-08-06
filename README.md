@@ -196,6 +196,9 @@ userspace server障害後の`QUIESCED`なら`rublk recover`を`Type=forking`の�
 v2へ正規化する。未知のversionはfail-closedで拒否する。`node.node_id`を指定したapplyは
 `/etc/machine-id`が一致するノードだけで実行できる。runtime pathやBPF pin rootのようなホストローカル設定は
 ワークロードdesiredへ混在させず、独立したnode configで管理する。
+`vm_id`と`volume_id`はJSON上では従来どおり文字列だが、内部では別々の型として扱い、空文字、128 byte超、
+先頭の記号、`[A-Za-z0-9._-]`以外をdeserialize時点で拒否する。これによりVM IDとvolume IDの取り違えを
+コンパイル時に検出できる。
 
 `source_template`と`capacity_bytes`は省略可能。`backing_file`が存在せず`source_template`が指定されている場合、
 reconcileは同じdirectoryの一時ファイルへ`cp --reflink=auto --sparse=always`で作成し、データを

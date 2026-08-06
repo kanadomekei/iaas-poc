@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::identity::VmId;
 use crate::volume::{DesiredVolume, ReconcileChange as VolumeReconcileChange};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -49,7 +50,7 @@ impl DesiredState {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesiredVm {
-    pub(crate) vm_id: String,
+    pub(crate) vm_id: VmId,
     pub(crate) dataplane_vm_id: u32,
     pub(crate) tenant_id: u32,
     pub(crate) ipv4: Ipv4Addr,
