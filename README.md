@@ -309,10 +309,13 @@ TC・BPF登録・egress policyという順序を明示し、欠落参照・重�
 volumeを作成・復旧した周期では、そのvolumeを`volume_ref`で参照するVMだけを次回観測まで`pending`にする。
 無関係なVMの起動・drift修復は同じ周期内で継続し、1つのstorage変更がノード全体のreconcileを止めない。
 
-常駐agentは`/var/lib/iaas-poc/node-inventory.json`へ、`/etc/machine-id`から得たnode identity、
-schema、世代番号、利用するdesired path、検証済みの完全な期待状態をatomicにcheckpointする。
+常駐agentは`/var/lib/iaas-poc/node-inventory.json`を小さなmanifestとして使い、`/etc/machine-id`から
+得たnode identity、schema、世代番号、利用するdesired path、世代別desired checkpointの相対file名と
+SHA-256を記録する。checkpointを先にfsyncし、最後にmanifestをatomic公開するため、電源断時もmanifestが
+未完成snapshotを指さない。v1のembedded desired inventoryは次回checkpoint時にv2へ移行する。
 期待状態が変わらない周期では書き込まず、変更時だけ世代を進める。既存inventoryが別nodeのもの、
-別desired path用、破損、symlink、未知schemaの場合は、resource操作前にその周期を停止する。
+別desired path用、破損、symlink、未知schema、checkpoint欠落・digest不一致の場合は、resource操作前に
+その周期を停止する。
 reconcileにblockerがなければ操作後の期待状態を保存するため、ホスト再起動で`/run/iaas`、TAP、
 eBPF map、transient unitが消えても、永続desiredとnode inventoryを照合して同じidentityから再作成
 できる。inventoryはdesiredの代替ではなく安全確認用なので、desiredが欠落・破損した場合は復旧を
