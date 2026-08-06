@@ -23,6 +23,7 @@ VM_STATE_DIR=""
 
 BRIDGE=br-iaas
 MANAGED_BRIDGE=br-managed
+MANAGED_OVERLAY=vx-managed
 TAP=tap-vm001
 HOST_IP=172.30.0.1
 VM_IP=172.30.0.11
@@ -59,6 +60,7 @@ cleanup() {
   ip link del "$TAP2" 2>/dev/null || true
   ip link del "$BRIDGE" 2>/dev/null || true
   ip link del "$MANAGED_BRIDGE" 2>/dev/null || true
+  ip link del "$MANAGED_OVERLAY" 2>/dev/null || true
   rm -rf /sys/fs/bpf/vmswitch 2>/dev/null || true
   if [[ "$RUN_DIR" == "$WORK_DIR"/run.* ]]; then
     rm -rf "$RUN_DIR"
@@ -224,6 +226,12 @@ cat >"$DESIRED_SOURCE" <<EOF
       "mtu": 1500
     }
   ],
+  "overlay": {
+    "overlay_id": "primary",
+    "device": "$MANAGED_OVERLAY",
+    "destination_port": 4789,
+    "mtu": 1450
+  },
   "remote_endpoints": [
     {
       "network_ref": "managed-test",
@@ -330,6 +338,14 @@ if [ -d "/sys/class/net/$MANAGED_BRIDGE/bridge" ] \
   ok "agentが宣言されたbridgeと所有checkpointを作成した"
 else
   ng "agentが宣言されたbridgeを作成していない"
+fi
+if [ -e "/sys/class/net/$MANAGED_OVERLAY" ] \
+  && [ -f "/run/iaas/overlay-primary.vmswitch-owner.json" ] \
+  && tc -j filter show dev "$MANAGED_OVERLAY" ingress \
+    | jq -e 'any(.[]?; .options.bpf_name == "from_overlay")' >/dev/null; then
+  ok "agentが宣言されたVXLANとfrom_overlay attachmentを作成した"
+else
+  ng "agentが宣言されたoverlay dataplaneを作成していない"
 fi
 
 CH_PID=$(systemctl show --property=MainPID --value "$CH_UNIT")
@@ -747,9 +763,26 @@ else
   echo "$REMOTE_UPDATE_REPORT"
 fi
 
+jq '.overlay.destination_port = 8472' \
+  "$RUN_DIR/remote-updated.json" >"$RUN_DIR/overlay-updated.json"
+OVERLAY_UPDATE_REPORT=$(
+  "$BIN" reconcile --desired "$RUN_DIR/overlay-updated.json" --apply --json
+)
+if jq -e \
+  'any(.overlay_changes[]?;
+     .overlay_id == "primary" and .resource == "overlay_runtime" and .applied)' \
+  <<<"$OVERLAY_UPDATE_REPORT" >/dev/null \
+  && ip -d link show dev "$MANAGED_OVERLAY" | grep -q 'dstport 8472'; then
+  ok "overlay transport driftをVXLAN再作成で修復した"
+else
+  ng "overlay transport driftを修復できない"
+  echo "$OVERLAY_UPDATE_REPORT"
+fi
+
 jq '(.networks[] | select(.network_id == "managed-test") | .state) = "absent"
+    | .overlay.state = "absent"
     | .remote_endpoints = []' \
-  "$RUN_DIR/remote-updated.json" >"$RUN_DIR/network-absent.json"
+  "$RUN_DIR/overlay-updated.json" >"$RUN_DIR/network-absent.json"
 "$BIN" write-desired \
   --from "$RUN_DIR/network-absent.json" \
   --out "$DESIRED_STATE" >/dev/null
@@ -765,10 +798,16 @@ if jq -e \
        .ipv4 == "172.30.0.99" and (.network_ref == null) and .applied)' \
     <<<"$NETWORK_DELETE_REPORT" >/dev/null \
   && [ ! -e "/sys/class/net/$MANAGED_BRIDGE" ] \
-  && [ ! -e "/run/iaas/network-managed-test.vmswitch-owner.json" ]; then
-  ok "所有bridgeをnetwork state=absentで削除した"
+  && [ ! -e "/run/iaas/network-managed-test.vmswitch-owner.json" ] \
+  && jq -e \
+    'any(.overlay_changes[]?;
+       .overlay_id == "primary" and .resource == "overlay_runtime" and .applied)' \
+    <<<"$NETWORK_DELETE_REPORT" >/dev/null \
+  && [ ! -e "/sys/class/net/$MANAGED_OVERLAY" ] \
+  && [ ! -e "/run/iaas/overlay-primary.vmswitch-owner.json" ]; then
+  ok "所有bridgeとVXLANをstate=absentで削除した"
 else
-  ng "宣言networkのabsent lifecycleが収束しない"
+  ng "宣言network/overlayのabsent lifecycleが収束しない"
   echo "$NETWORK_DELETE_REPORT"
 fi
 

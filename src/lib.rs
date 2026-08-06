@@ -22,11 +22,13 @@ mod app;
 mod atomic_file;
 mod cli;
 mod command;
+mod dataplane_config;
 mod dataplane_manifest;
 mod identity;
 mod inventory;
 mod model;
 mod network;
+mod overlay;
 mod reconcile_lock;
 mod remote_endpoint;
 mod systemd_unit;
@@ -39,7 +41,7 @@ use model::*;
 
 use anyhow::{anyhow, Context, Result};
 use aya::maps::lpm_trie::Key as LpmKey;
-use aya::maps::{Array, HashMap as BpfHashMap, LpmTrie, Map, MapData, PerCpuArray};
+use aya::maps::{HashMap as BpfHashMap, LpmTrie, Map, MapData, PerCpuArray};
 use aya::programs::tc::{NlOptions, TcAttachOptions};
 use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::{EbpfLoader, Pod};
@@ -72,17 +74,6 @@ struct SgKeyBody {
     addr: u32,
 }
 unsafe impl Pod for SgKeyBody {}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct DataplaneConfig {
-    schema_version: u32,
-    vxlan_ifindex: u32,
-    uplink_ifindex: u32,
-    flags: u32,
-}
-unsafe impl Pod for DataplaneConfig {}
-const _: () = assert!(std::mem::size_of::<DataplaneConfig>() == 16);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct SgRule {
@@ -662,7 +653,20 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
         .filter(|network| !network.is_present())
         .map(|network| network.bridge.as_str())
         .collect::<std::collections::HashSet<_>>();
+    if let Some(overlay) = &desired.overlay {
+        overlay.validate()?;
+    }
     if let Some(remote_endpoints) = &desired.remote_endpoints {
+        if !remote_endpoints.is_empty()
+            && desired
+                .overlay
+                .as_ref()
+                .is_some_and(|overlay| !overlay.is_present())
+        {
+            return Err(anyhow!(
+                "remote endpoints cannot reference an overlay whose desired state is absent"
+            ));
+        }
         let local_vm_ips = desired
             .vms
             .iter()
@@ -1721,10 +1725,11 @@ fn reconcile_with_deferred_vms(
         volume_changes: Vec::new(),
         network_changes: Vec::new(),
         remote_endpoint_changes: Vec::new(),
+        overlay_changes: Vec::new(),
         actions: Vec::new(),
         blockers,
     };
-    report.actions = build_action_graph(desired, &report.changes, &[], &[], &[], apply);
+    report.actions = build_action_graph(desired, &report.changes, &[], &[], &[], &[], apply);
     report
 }
 
@@ -1734,6 +1739,7 @@ fn build_action_graph(
     volume_changes: &[volume::ReconcileChange],
     network_changes: &[network::ReconcileChange],
     remote_endpoint_changes: &[remote_endpoint::ReconcileChange],
+    overlay_changes: &[overlay::ReconcileChange],
     apply: bool,
 ) -> Vec<action::ActionNode> {
     use action::{ActionId, ActionNode, ActionState, ActionSubject, ResourceKind};
@@ -1785,6 +1791,15 @@ fn build_action_graph(
                 change_state(change.applied),
             )
         }))
+        .chain(overlay_changes.iter().map(|change| {
+            (
+                ActionId {
+                    subject: ActionSubject::Overlay(change.overlay_id.clone()),
+                    resource: change.resource,
+                },
+                change_state(change.applied),
+            )
+        }))
         .collect::<std::collections::HashMap<_, _>>();
 
     let mut ids = Vec::new();
@@ -1807,6 +1822,12 @@ fn build_action_graph(
             subject: ActionSubject::RemoteEndpoint(endpoint.ipv4),
             resource: ResourceKind::RemoteEndpoint,
         }));
+    }
+    if let Some(overlay) = &desired.overlay {
+        ids.push(ActionId {
+            subject: ActionSubject::Overlay(overlay.overlay_id.clone()),
+            resource: ResourceKind::OverlayRuntime,
+        });
     }
     for vm in &desired.vms {
         ids.push(ActionId {
@@ -1878,10 +1899,17 @@ fn build_action_graph(
                 .iter()
                 .find(|endpoint| &endpoint.ipv4 == ipv4)
                 .map(|endpoint| {
-                    vec![ActionId {
+                    let mut dependencies = vec![ActionId {
                         subject: ActionSubject::Network(endpoint.network_ref.clone()),
                         resource: ResourceKind::NetworkBridge,
-                    }]
+                    }];
+                    if let Some(overlay) = &desired.overlay {
+                        dependencies.push(ActionId {
+                            subject: ActionSubject::Overlay(overlay.overlay_id.clone()),
+                            resource: ResourceKind::OverlayRuntime,
+                        });
+                    }
+                    dependencies
                 })
                 .unwrap_or_default(),
             (
@@ -2012,6 +2040,7 @@ fn reconcile_from_path(
             inventory::validate_existing(inventory_path, desired_path)?;
         }
     }
+    let overlay_report = overlay::reconcile(desired.overlay.as_ref(), apply);
     let network_report = network::reconcile(&desired.networks, apply);
     let volume_report = volume::reconcile(&desired.volumes, apply);
     let deferred_remote_networks = network_report
@@ -2020,8 +2049,13 @@ fn reconcile_from_path(
         .filter(|change| apply && !change.applied)
         .map(|change| change.network_id.clone())
         .collect::<std::collections::HashSet<_>>();
-    let remote_endpoint_report =
-        remote_endpoint::reconcile(&desired, apply, &deferred_remote_networks);
+    let overlay_ready = overlay_report.blockers.is_empty()
+        && overlay_report.changes.iter().all(|change| change.applied);
+    let remote_endpoint_report = if apply && !overlay_ready && desired.overlay.is_some() {
+        remote_endpoint::reconcile(&desired, false, &deferred_remote_networks)
+    } else {
+        remote_endpoint::reconcile(&desired, apply, &deferred_remote_networks)
+    };
 
     // A VM that references a volume changed in this cycle must wait for a new
     // observation. Unrelated VMs remain independently repairable.
@@ -2060,21 +2094,25 @@ fn reconcile_from_path(
     report.volume_changes = volume_report.changes;
     report.network_changes = network_report.changes;
     report.remote_endpoint_changes = remote_endpoint_report.changes;
+    report.overlay_changes = overlay_report.changes;
     report.actions = build_action_graph(
         &desired,
         &report.changes,
         &report.volume_changes,
         &report.network_changes,
         &report.remote_endpoint_changes,
+        &report.overlay_changes,
         apply,
     );
     report.blockers.extend(volume_report.blockers);
     report.blockers.extend(network_report.blockers);
     report.blockers.extend(remote_endpoint_report.blockers);
+    report.blockers.extend(overlay_report.blockers);
     report.converged = report.converged
         && volume_report.converged
         && network_report.converged
         && remote_endpoint_report.converged
+        && overlay_report.converged
         && report.blockers.is_empty();
     if apply && report.blockers.is_empty() {
         if let Some(inventory_path) = inventory_path {
@@ -2123,6 +2161,13 @@ fn cmd_reconcile(
             println!(
                 "  {action}: remote endpoint {} ({})",
                 change.ipv4, change.reason
+            );
+        }
+        for change in &report.overlay_changes {
+            let action = if change.applied { "applied" } else { "planned" };
+            println!(
+                "  {action}: overlay {} {} on {} ({})",
+                change.overlay_id, change.resource, change.device, change.reason
             );
         }
         for blocker in &report.blockers {
@@ -2222,6 +2267,9 @@ fn cmd_attach(
     uplink: Option<String>,
     daemon: bool,
 ) -> Result<()> {
+    if devs.is_empty() && vxlan.is_none() {
+        return Err(anyhow!("attach requires at least one --dev or --vxlan"));
+    }
     std::fs::create_dir_all(PIN_PATH).ok();
     dataplane_manifest::prepare(std::path::Path::new(PIN_PATH), BPF_OBJ)?;
 
@@ -2236,16 +2284,11 @@ fn cmd_attach(
         let map = ebpf
             .map_mut("dataplane_config")
             .ok_or_else(|| anyhow!("map dataplane_config not found"))?;
-        let mut config_map: Array<_, DataplaneConfig> = Array::try_from(map)?;
-        let mut config = config_map.get(&0, 0).unwrap_or_default();
-        config.schema_version = 1;
-        if let Some(device) = &vxlan {
-            config.vxlan_ifindex = ifindex_of(device)?;
-        }
-        if let Some(device) = &uplink {
-            config.uplink_ifindex = ifindex_of(device)?;
-        }
-        config_map.set(0, config, 0)?;
+        dataplane_config::update_loaded(
+            map,
+            vxlan.as_deref().map(ifindex_of).transpose()?,
+            uplink.as_deref().map(ifindex_of).transpose()?,
+        )?;
     }
 
     // VM 側デバイス: TC ingress に from_vm
@@ -2509,6 +2552,7 @@ mod tests {
             schema_version: CURRENT_DESIRED_SCHEMA_VERSION,
             node: DesiredNode::default(),
             networks: Vec::new(),
+            overlay: None,
             remote_endpoints: None,
             volumes: Vec::new(),
             vms: vec![DesiredVm {
@@ -2945,6 +2989,7 @@ mod tests {
             schema_version: CURRENT_DESIRED_SCHEMA_VERSION,
             node: DesiredNode::default(),
             networks: Vec::new(),
+            overlay: None,
             remote_endpoints: None,
             volumes: vec![DesiredVolume {
                 volume_id: "future-root".parse().unwrap(),
@@ -3095,7 +3140,7 @@ mod tests {
                 applied: false,
             },
         ];
-        let graph = build_action_graph(&desired, &changes, &[], &[], &[], true);
+        let graph = build_action_graph(&desired, &changes, &[], &[], &[], &[], true);
         assert!(action::validate_graph(&graph).is_ok());
         let runtime = graph
             .iter()

@@ -251,10 +251,21 @@ bridgeはtop-level `networks`で宣言できる。missing bridgeはAgentが作�
 "networks": [
   { "network_id": "tenant-a", "bridge": "br-tenant-a", "tenant_id": 7, "mtu": 1500 }
 ],
+"overlay": {
+  "overlay_id": "primary",
+  "device": "vxlan0",
+  "destination_port": 4789,
+  "local_vtep": "192.0.2.10",
+  "mtu": 1450
+},
 "remote_endpoints": [
   { "network_ref": "tenant-a", "ipv4": "10.0.0.99", "vtep": "192.0.2.20" }
 ]
 ```
+
+top-level `overlay`はnode-wide collect-metadata VXLANを表す。Agentはmissing linkを作成し、
+`from_overlay`をTC ingressへattachし、共有`dataplane_config` mapのifindexを更新する。
+所有権checkpointがあるVXLANだけをMTU修復・`state: "absent"`削除し、外部作成linkは削除しない。
 
 `remote_endpoints`はnetworkの`tenant_id`からBPF overlay metadataを生成し、追加・VTEP変更・削除を
 `remote_by_ip` mapへ収束させる。フィールド自体を省略すると従来の`add-remote-vm`管理を保持し、
