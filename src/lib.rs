@@ -22,6 +22,7 @@ mod app;
 mod atomic_file;
 mod cli;
 mod command;
+mod dataplane_manifest;
 mod identity;
 mod inventory;
 mod model;
@@ -2211,6 +2212,7 @@ fn cmd_attach(
     daemon: bool,
 ) -> Result<()> {
     std::fs::create_dir_all(PIN_PATH).ok();
+    dataplane_manifest::prepare(std::path::Path::new(PIN_PATH), BPF_OBJ)?;
 
     let vxlan_ifindex = match &vxlan {
         Some(d) => ifindex_of(d)?,
@@ -2269,6 +2271,7 @@ fn cmd_attach(
     }
 
     log::info!("maps pinned under {PIN_PATH}");
+    dataplane_manifest::activate(BPF_OBJ)?;
 
     if daemon {
         log::info!("running; stdin に何か入力すると detach します");
@@ -2298,6 +2301,7 @@ fn ctrlc_handler(tx: std::sync::mpsc::Sender<()>) {
 }
 
 fn pinned_map_data(name: &str) -> Result<MapData> {
+    dataplane_manifest::validate(std::path::Path::new(PIN_PATH), BPF_OBJ)?;
     let path = PathBuf::from(PIN_PATH).join(name);
     MapData::from_pin(&path)
         .with_context(|| format!("open pinned map {}: attach していますか?", path.display()))

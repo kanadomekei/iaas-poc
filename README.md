@@ -260,6 +260,10 @@ bridgeはtop-level `networks`で宣言できる。missing bridgeはAgentが作�
 `remote_by_ip` mapへ収束させる。フィールド自体を省略すると従来の`add-remote-vm`管理を保持し、
 空配列を明示するとmapを空へ収束させる。重複IP、存在しない／absent network参照、tenant未設定は拒否する。
 
+BPF attachは`/run/iaas/dataplane-manifest.json`へmap ABI世代と埋め込みBPF objectのSHA-256を記録する。
+pin済みmapにmanifestがない、ABI/object hashが異なる、attach途中の`preparing`状態である場合、別プロセスからの
+map操作はfail closedで拒否する。これにより、upgrade後に互換性不明なmapを誤って読み書きしない。
+
 既存のfirmware・disk・networkからmissing VMを起動する場合は、そのVMに`launch`を明示する:
 
 ```json

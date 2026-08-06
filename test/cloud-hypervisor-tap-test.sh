@@ -310,26 +310,9 @@ done
   exit 1
 }
 
-launch_reported=false
-for _ in $(seq 1 50); do
-  LAUNCH_JOURNAL=$(journalctl -u "$AGENT_UNIT" --no-pager -o cat)
-  if jq -Rse \
-    '[splits("\\n") | fromjson?]
-     | any(.[];
-         .report != null
-         and any(.report.changes[]?;
-           .vm_id == "vm002"
-           and .resource == "vm_runtime"
-           and .applied))' \
-    <<<"$LAUNCH_JOURNAL" >/dev/null; then
-    launch_reported=true
-    break
-  fi
-  sleep 0.1
-done
 if systemctl is-active --quiet "$CH_UNIT" \
   && systemctl is-active --quiet "$CH_UNIT2" \
-  && [ "$launch_reported" = true ]; then
+  && [ "$vm2_launched" = true ]; then
   ok "agentがmissing vm002のTAP・eBPF・systemd serviceを作成した"
 else
   ng "agentがmissing vm002を起動できていない"

@@ -152,6 +152,22 @@ info "Host A / Host BにVMとcollect-metadata VXLANを作成"
 setup_vm_host "$HOST_A" "$VM_A_IP" "$VM_A_MAC" 1
 setup_vm_host "$HOST_B" "$VM_B_IP" "$VM_B_MAC" 2
 
+info "T0: BPF runtime manifest不一致をfail closedで拒否"
+if docker exec "$HOST_A" sh -ceu '
+  manifest=/run/iaas/dataplane-manifest.json
+  cp "$manifest" /tmp/dataplane-manifest.json
+  sed -i "s/\"object_sha256\": \"[^\"]*\"/\"object_sha256\": \"tampered\"/" "$manifest"
+  if "$1" stats >/dev/null 2>&1; then
+    exit 1
+  fi
+  mv /tmp/dataplane-manifest.json "$manifest"
+  "$1" stats >/dev/null
+' sh "$BIN"; then
+  ok "object hash不一致のpinned mapを拒否し、manifest復元後に再利用できた"
+else
+  ng "BPF runtime manifestの整合性検証が機能しない"
+fi
+
 docker exec "$HOST_A" "$BIN" add-remote-vm --tenant "$TENANT" --ip "$VM_B_IP" --vtep "$HOST_B_IP"
 docker exec "$HOST_B" "$BIN" add-remote-vm --tenant "$TENANT" --ip "$VM_A_IP" --vtep "$HOST_A_IP"
 docker exec "$HOST_A" ip netns exec vm ip neigh replace "$VM_B_IP" lladdr "$VM_B_MAC" dev eth0 nud permanent
