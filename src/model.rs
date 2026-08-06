@@ -13,7 +13,7 @@ pub(crate) struct ObservedBpfVm {
     pub(crate) mac: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesiredState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -21,7 +21,7 @@ pub(crate) struct DesiredState {
     pub(crate) vms: Vec<DesiredVm>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesiredVm {
     pub(crate) vm_id: String,
@@ -58,7 +58,7 @@ impl DesiredVmState {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesiredLaunch {
     pub(crate) cloud_hypervisor: PathBuf,
@@ -69,12 +69,38 @@ pub(crate) struct DesiredLaunch {
     pub(crate) memory_mib: u64,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesiredDisk {
     pub(crate) path: PathBuf,
     #[serde(default)]
+    pub(crate) image_type: Option<DesiredDiskImageType>,
+    #[serde(default)]
     pub(crate) readonly: bool,
+    #[serde(default)]
+    pub(crate) disable_io_uring: bool,
+    #[serde(default)]
+    pub(crate) disable_aio: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DesiredDiskImageType {
+    Raw,
+    Qcow2,
+    Vhd,
+    Vhdx,
+}
+
+impl DesiredDiskImageType {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Qcow2 => "qcow2",
+            Self::Vhd => "vhd",
+            Self::Vhdx => "vhdx",
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]

@@ -72,7 +72,9 @@ sudo ./target/release/vmswitch observe --json --strict
 
 # 完全な期待VM一覧との差分を確認し、安全なeBPF登録差分だけを修復
 sudo ./target/release/vmswitch reconcile --desired desired.json --json
-sudo ./target/release/vmswitch reconcile --desired desired.json --apply --json
+sudo ./target/release/vmswitch reconcile \
+     --desired /var/lib/iaas-poc/desired.json \
+     --inventory /var/lib/iaas-poc/node-inventory.json --apply --json
 
 # 検証済みの期待状態を同一filesystem内のrenameで安全に更新
 sudo ./target/release/vmswitch write-desired \
@@ -80,7 +82,9 @@ sudo ./target/release/vmswitch write-desired \
 
 # 期待状態を毎周期読み直し、観測と安全な修復を繰り返すノードagent
 sudo ./target/release/vmswitch agent \
-     --desired /run/iaas/desired.json --interval-ms 5000 --json
+     --desired /var/lib/iaas-poc/desired.json \
+     --inventory /var/lib/iaas-poc/node-inventory.json \
+     --interval-ms 5000 --json
 ```
 
 ## 実装している分離
@@ -99,13 +103,13 @@ sudo ./target/release/vmswitch agent \
 - `nix develop` による再現可能なビルド環境 (clang 18.1.8 / libbpf 1.7.0 / cargo 1.97 / bpftool 7.7.0)
 - eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 5 マップ / 535 命令スロット)
 - BTF の生成確認 (`.maps` DATASEC に pinning 付き 5 マップ、`struct vm_meta` 24 バイト、`struct remote_meta` 8 バイト)
-- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 52 件
+- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 57 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
 - Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **28項目すべて通過**
 - raw templateからのatomicなvolume backing作成、desired volumeのmissing起動・QUIESCED復旧と、ublk diskを接続したCloud HypervisorのRunning・データ保持を確認
 - logical sector 512のdesired ublk volumeをroot diskとしてUbuntu Nobleを起動し、cloud-init完了を確認
-- Talos Linux v1.13.3 NoCloudをbuffered ublk root diskから起動し、CIDATAの静的IP・Machine Configurationを使ってTalos API疎通を確認
+- Talos Linux v1.13.3 sd-boot NoCloudを10GiBのbuffered ublk root diskから起動し、CIDATAの静的IP・Machine Configuration、STATE・EPHEMERAL volumeのreadyを確認。Cloud Hypervisor v53へ`image_type=raw`を明示した同期backendを使い、host再起動相当のruntime消失後に永続node inventoryからublk・VMを再作成してTalos APIと両volumeが復旧することを確認
 - 稼働中Ubuntuのrublk serverを3回連続でSIGKILLし、各回QUIESCEDからreconcileで復旧後にguestのfsync付きroot disk I/O再開を確認（SIGKILLからheartbeat再開まで最大2498ms）
 - 250ms周期のnode agent稼働中にUbuntuのrublk serverを3回連続でSIGKILLし、手動操作なしでdeviceのLIVE復帰とguestのfsync付きI/O再開を確認（最大1505ms）
 - IPv4/ARPアンチスプーフィング、ローカル/リモートのテナント分離、SG、VXLAN往復、MTU 1450、誤VNI、未登録宛先、偽装VTEPをカウンタで確認
@@ -116,7 +120,7 @@ sudo ./target/release/vmswitch agent \
 - 物理ホスト2台でのVXLAN end-to-end通信
 - 暗号学的なホスト認証（現在のVTEP照合はunderlay IPを信頼する）
 - 物理NICを含む実ホストbridge、RBD状態との照合
-- Talos初回bootloader cleanupで一度発生するublk GPT同期I/Oエラーの原因特定（guest自動再起動後は成功しTalos APIへ到達）
+- 実際のホスト電源再起動をまたいだnode inventory、volume、VM、TAP、eBPF状態の自動復旧
 
 実機で:
 
@@ -130,8 +134,8 @@ sudo -E env "PATH=$PATH" ./test/netns-test.sh
 # 初回は公式firmwareとUbuntu cloud imageを ~/.cache/iaas-poc/ 以下へ取得する
 ./test/cloud-hypervisor-tap-container-test.sh
 
-# Talos NoCloudをublk root diskから起動し、Talos APIへの到達を確認する
-# 初回はImage Factoryから約200MiBの圧縮イメージを取得する
+# sd-boot専用Talos NoCloudをublk root diskから起動し、永続storageとruntime再作成を確認する
+# 初回はImage Factoryから約110MiBの圧縮イメージを取得する
 nix develop -c sh -c '
   sudo env PATH="$PATH" BIN="$PWD/target/release/vmswitch" \
     RUBLK=/home/kanadome/.cargo/bin/rublk \
@@ -173,6 +177,7 @@ userspace server障害後の`QUIESCED`なら`rublk recover`を`Type=forking`の�
       "rublk": "/home/kanadome/.cargo/bin/rublk",
       "backing_file": "/var/lib/iaas-poc/volumes/vm002.raw",
       "source_template": "/var/lib/iaas-poc/templates/ubuntu-noble.raw",
+      "capacity_bytes": 10737418240,
       "logical_block_size": 512,
       "buffered_io": false
     }
@@ -181,15 +186,17 @@ userspace server障害後の`QUIESCED`なら`rublk recover`を`Type=forking`の�
 }
 ```
 
-`source_template`は省略可能。`backing_file`が存在せず`source_template`が指定されている場合、
+`source_template`と`capacity_bytes`は省略可能。`backing_file`が存在せず`source_template`が指定されている場合、
 reconcileは同じdirectoryの一時ファイルへ`cp --reflink=auto --sparse=always`で作成し、データを
 `fsync`してからhard linkで公開する。reflink対応filesystemではCoW clone、非対応filesystemでは
-sparse copyにフォールバックする。既存の`backing_file`は上書きしない。backing作成とublk起動は
+sparse copyにフォールバックする。`capacity_bytes`がtemplateより大きければ、コピー後のsparse
+backingを指定容量まで拡張する。templateより小さい容量、block sizeに整列しない容量、期待容量と
+異なる既存backingは安全のためblockする。既存の`backing_file`は上書きしない。backing作成とublk起動は
 別々のreconcile周期で行い、古い観測結果との競合を避ける。
 
 Agentがprovisionしたbackingには、同じdirectoryへ
 `<backing_file>.vmswitch-owner.json`という所有権メタデータもatomicに作成する。メタデータには
-schema version、管理主体、volume ID、backing path、作成元template、作成時刻を記録する。
+schema version、管理主体、volume ID、backing path、作成元template、期待容量、作成時刻を記録する。
 既存backingにメタデータがなければ外部管理リソースとして起動できるが、メタデータが存在して
 volume IDやpathがdesiredと一致しない場合は操作をblockする。また、メタデータだけが残っている
 場合はデータ消失の可能性があるため、templateから同じpathへ自動再作成しない。
@@ -208,6 +215,14 @@ volumeを停止する場合は、エントリを単純に削除せず`state: "ab
 VMの`launch.disks[].path`には通常ファイルだけでなく`/dev/ublkb0`のようなブロックデバイスも
 指定できる。volumeを起動・復旧した周期ではVM操作を次の観測周期へ送り、古い観測結果との競合を
 避ける。`volume_id`と`device_id`はそれぞれノード内で一意でなければならない。
+
+Cloud Hypervisor v53の非同期RAW backendからublk block deviceへGPT同期書き込みを行うと、
+guestへI/O errorが返る組み合わせを確認している。io_uringは再現性をもって失敗し、Linux AIOも
+成功・失敗の両方を観測した一方、同期backendでは同じTalos初回起動が成功する。このためublk diskには
+`"image_type": "raw"`、`"disable_io_uring": true`、`"disable_aio": true`を指定する。
+`image_type`を省略するとCloud Hypervisor v53は自動判定したraw diskのsector 0書き込みを保護のため
+拒否する。それぞれCloud Hypervisorの`image_type=raw`、
+`_disable_io_uring=on`、`_disable_aio=on`へ変換され、通常ファイルのdiskでは既定の`false`を使う。
 
 既存のfirmware・disk・bridgeからmissing VMを起動する場合は、そのVMに`launch`を明示する:
 
@@ -256,6 +271,15 @@ missing unitに対しTAP作成、bridge接続、eBPF attach/VM・SG登録、tran
 更新を再起動なしで取り込める。JSONの破損、観測エラー、blocking driftが発生しても常駐処理は
 終了せず、周期ごとの結果をJSON Linesで出力して次回のreconcileを続ける。
 
+常駐agentは`/var/lib/iaas-poc/node-inventory.json`へ、`/etc/machine-id`から得たnode identity、
+schema、世代番号、利用するdesired path、検証済みの完全な期待状態をatomicにcheckpointする。
+期待状態が変わらない周期では書き込まず、変更時だけ世代を進める。既存inventoryが別nodeのもの、
+別desired path用、破損、symlink、未知schemaの場合は、resource操作前にその周期を停止する。
+reconcileにblockerがなければ操作後の期待状態を保存するため、ホスト再起動で`/run/iaas`、TAP、
+eBPF map、transient unitが消えても、永続desiredとnode inventoryを照合して同じidentityから再作成
+できる。inventoryはdesiredの代替ではなく安全確認用なので、desiredが欠落・破損した場合は復旧を
+推測せず停止する。
+
 本番ホストへnode agentを導入する場合:
 
 ```bash
@@ -266,7 +290,7 @@ sudo systemctl start vmswitch-agent
 sudo journalctl -u vmswitch-agent -f -o cat
 ```
 
-周期や期待状態のパスは`/etc/iaas-poc/vmswitch-agent.env`で変更する。unitは
+周期、期待状態、node inventoryのパスは`/etc/iaas-poc/vmswitch-agent.env`で変更する。unitは
 `CAP_BPF`・`CAP_NET_ADMIN`・`CAP_PERFMON`だけを残し、filesystemを原則read-onlyにした上で
 `/sys/fs/bpf`だけを書き込み可能にする。`PrivateTmp=yes`のため、Cloud HypervisorのAPI socketは
 隔離される`/tmp`・`/var/tmp`ではなく、`/run/iaas`などの共有runtime directoryへ置く。

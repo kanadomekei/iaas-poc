@@ -81,6 +81,9 @@ pub(crate) enum Cmd {
         /// JSON形式で結果を出力する
         #[arg(long)]
         json: bool,
+        /// apply前に更新する永続ノードインベントリ（省略時は無効）
+        #[arg(long)]
+        inventory: Option<PathBuf>,
     },
     /// 期待状態を検証し、同一directory内のrenameでatomicに更新する
     WriteDesired {
@@ -93,6 +96,9 @@ pub(crate) enum Cmd {
     Agent {
         #[arg(long)]
         desired: PathBuf,
+        /// 再起動をまたいで期待状態とノードidentityを保持するチェックポイント
+        #[arg(long)]
+        inventory: Option<PathBuf>,
         #[arg(long, default_value_t = 5000)]
         interval_ms: u64,
         /// テスト・診断用。省略時は無期限に実行する
@@ -166,6 +172,29 @@ mod tests {
                 json: true,
                 strict: true
             }
+        ));
+    }
+
+    #[test]
+    fn parses_agent_with_persistent_inventory() {
+        let cli = Cli::try_parse_from([
+            "vmswitch",
+            "agent",
+            "--desired",
+            "/var/lib/iaas-poc/desired.json",
+            "--inventory",
+            "/var/lib/iaas-poc/node-inventory.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Agent {
+                desired,
+                inventory: Some(inventory),
+                ..
+            } if desired.as_path() == std::path::Path::new("/var/lib/iaas-poc/desired.json")
+                && inventory.as_path()
+                    == std::path::Path::new("/var/lib/iaas-poc/node-inventory.json")
         ));
     }
 }

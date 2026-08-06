@@ -6,9 +6,10 @@ After=local-fs.target
 [Service]
 Type=simple
 Environment=VMSWITCH_DESIRED_STATE=/var/lib/iaas-poc/desired.json
+Environment=VMSWITCH_NODE_INVENTORY=/var/lib/iaas-poc/node-inventory.json
 Environment=VMSWITCH_INTERVAL_MS=5000
 EnvironmentFile=-/etc/iaas-poc/vmswitch-agent.env
-ExecStart=/usr/local/libexec/iaas-poc/vmswitch agent --desired ${VMSWITCH_DESIRED_STATE} --interval-ms ${VMSWITCH_INTERVAL_MS} --json
+ExecStart=/usr/local/libexec/iaas-poc/vmswitch agent --desired ${VMSWITCH_DESIRED_STATE} --inventory ${VMSWITCH_NODE_INVENTORY} --interval-ms ${VMSWITCH_INTERVAL_MS} --json
 Restart=always
 RestartSec=2s
 StateDirectory=iaas-poc
