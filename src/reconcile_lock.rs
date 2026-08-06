@@ -4,7 +4,9 @@ use anyhow::{anyhow, Context, Result};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-pub(crate) const DEFAULT_PATH: &str = "/run/iaas/reconcile.lock";
+pub(crate) fn default_path() -> std::path::PathBuf {
+    crate::node_runtime::runtime_path("reconcile.lock")
+}
 
 pub(crate) struct Guard {
     _file: std::fs::File,

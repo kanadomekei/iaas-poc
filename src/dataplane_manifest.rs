@@ -35,7 +35,7 @@ struct Manifest {
 }
 
 fn path() -> PathBuf {
-    PathBuf::from("/run/iaas/dataplane-manifest.json")
+    crate::node_runtime::runtime_path("dataplane-manifest.json")
 }
 
 fn expected(object: &[u8], phase: Phase) -> Manifest {

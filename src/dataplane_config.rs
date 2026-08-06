@@ -3,9 +3,6 @@
 use anyhow::{anyhow, Context, Result};
 use aya::maps::{Array, Map, MapData};
 use aya::Pod;
-use std::path::{Path, PathBuf};
-
-const PIN_PATH: &str = "/sys/fs/bpf/vmswitch";
 const MAP_NAME: &str = "dataplane_config";
 
 #[repr(C)]
@@ -38,9 +35,9 @@ pub(crate) fn update_loaded(
 }
 
 fn open() -> Result<Array<MapData, Config>> {
-    let pin_path = Path::new(PIN_PATH);
+    let pin_path = std::path::Path::new(crate::node_runtime::BPF_PIN_DIR);
     crate::dataplane_manifest::validate(pin_path, crate::BPF_OBJ)?;
-    let path = PathBuf::from(pin_path).join(MAP_NAME);
+    let path = crate::node_runtime::bpf_pin_path(MAP_NAME);
     let map = Map::Array(
         MapData::from_pin(&path).with_context(|| format!("open pinned map {}", path.display()))?,
     );
