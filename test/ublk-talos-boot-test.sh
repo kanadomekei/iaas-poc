@@ -192,17 +192,20 @@ assert_clean_boot_journal() {
 }
 
 assert_inventory() {
+  checkpoint_file=$(jq -r '.desired_checkpoint.file' "$INVENTORY")
   jq -e \
     --arg node_id "$(tr -d '\n' </etc/machine-id)" \
     --arg desired_path "$DESIRED" \
-    '.schema_version == 1
+    '.schema_version == 2
      and .managed_by == "vmswitch"
      and .node_id == $node_id
      and .generation == 1
      and .desired_path == $desired_path
-     and (.desired.volumes | length) == 1
-     and (.desired.vms | length) == 1' \
+     and (.desired_checkpoint.sha256 | length) == 64' \
     "$INVENTORY" >/dev/null
+  jq -e \
+    '(.volumes | length) == 1 and (.vms | length) == 1' \
+    "$(dirname "$INVENTORY")/$checkpoint_file" >/dev/null
 }
 
 assert_disk_backend_arguments() {
