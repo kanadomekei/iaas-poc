@@ -296,6 +296,11 @@ missing unitに対しTAP作成、bridge接続、eBPF attach/VM・SG登録、tran
 共通executorで適用し、応答しない`systemctl`、`rublk`、`ip`、`tc`でagent全体が永久停止することを
 防ぐ。desiredとnode inventoryのatomic JSON置換も同じ実装を使用する。
 
+reconcileのJSON reportは互換用の`changes`・`volume_changes`に加えて、typed `actions` DAGを返す。
+各nodeはVMまたはvolumeをsubjectとする安定したID、resource種別、`depends_on`、`satisfied`・`pending`・
+`applied`・`blocked`のstateを持つ。volume backing→volume runtime、managed disk→VM runtime、VM runtime→
+TC・BPF登録・egress policyという順序を明示し、欠落参照・重複ID・cycleを内部検証する。
+
 常駐agentは`/var/lib/iaas-poc/node-inventory.json`へ、`/etc/machine-id`から得たnode identity、
 schema、世代番号、利用するdesired path、検証済みの完全な期待状態をatomicにcheckpointする。
 期待状態が変わらない周期では書き込まず、変更時だけ世代を進める。既存inventoryが別nodeのもの、

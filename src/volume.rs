@@ -229,7 +229,7 @@ fn validate_ownership(volume: &DesiredVolume) -> Result<bool> {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ReconcileChange {
-    pub(crate) volume_id: String,
+    pub(crate) volume_id: VolumeId,
     pub(crate) resource: ResourceKind,
     pub(crate) device: String,
     pub(crate) reason: String,
@@ -908,7 +908,7 @@ fn reconcile_absent(
             }
         }
         report.changes.push(ReconcileChange {
-            volume_id: expected.volume_id.to_string(),
+            volume_id: expected.volume_id.clone(),
             resource: ResourceKind::VolumeRuntime,
             device: actual.device.clone(),
             reason: "desired volume state is absent".to_owned(),
@@ -950,7 +950,7 @@ fn reconcile_absent(
         }
     }
     report.changes.push(ReconcileChange {
-        volume_id: expected.volume_id.to_string(),
+        volume_id: expected.volume_id.clone(),
         resource: ResourceKind::VolumeBacking,
         device: expected.backing_file.display().to_string(),
         reason: "desired volume state is absent with deletion_policy delete".to_owned(),
@@ -1043,7 +1043,7 @@ fn reconcile_observed(
                 }
             }
             report.changes.push(ReconcileChange {
-                volume_id: expected.volume_id.to_string(),
+                volume_id: expected.volume_id.clone(),
                 resource: ResourceKind::VolumeBacking,
                 device: expected.backing_file.display().to_string(),
                 reason: format!(
@@ -1121,7 +1121,7 @@ fn reconcile_observed(
                 }
             }
             report.changes.push(ReconcileChange {
-                volume_id: expected.volume_id.to_string(),
+                volume_id: expected.volume_id.clone(),
                 resource: ResourceKind::VolumeRuntime,
                 device: actual.device.clone(),
                 reason: reason.to_owned(),

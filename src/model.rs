@@ -159,7 +159,7 @@ impl DesiredDiskImageType {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ReconcileChange {
-    pub(crate) vm_id: String,
+    pub(crate) vm_id: VmId,
     pub(crate) resource: ResourceKind,
     pub(crate) tap: String,
     pub(crate) reason: String,
@@ -173,6 +173,8 @@ pub(crate) struct ReconcileReport {
     pub(crate) changes: Vec<ReconcileChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) volume_changes: Vec<VolumeReconcileChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) actions: Vec<crate::action::ActionNode>,
     pub(crate) blockers: Vec<String>,
 }
 
