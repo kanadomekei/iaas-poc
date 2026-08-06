@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::command::{checked, collect_systemd_unit, stdout, systemd_properties};
+use crate::identity::VolumeId;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -43,7 +44,7 @@ impl DeletionPolicy {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesiredVolume {
-    pub(crate) volume_id: String,
+    pub(crate) volume_id: VolumeId,
     pub(crate) device_id: u32,
     pub(crate) rublk: PathBuf,
     pub(crate) backing_file: PathBuf,
@@ -67,9 +68,6 @@ impl DesiredVolume {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        if !valid_id(&self.volume_id) {
-            return Err(anyhow!("invalid desired volume_id: {}", self.volume_id));
-        }
         if !self.rublk.is_absolute() {
             return Err(anyhow!(
                 "rublk must be an absolute path for volume {}",
@@ -149,7 +147,7 @@ impl OwnershipMetadata {
             schema_version: OWNERSHIP_SCHEMA_VERSION,
             resource_type: OWNERSHIP_RESOURCE_TYPE.to_owned(),
             managed_by: OWNERSHIP_MANAGER.to_owned(),
-            volume_id: volume.volume_id.clone(),
+            volume_id: volume.volume_id.to_string(),
             backing_file: volume.backing_file.clone(),
             source_template: source_template.to_path_buf(),
             capacity_bytes: volume.capacity_bytes,
@@ -169,7 +167,7 @@ impl OwnershipMetadata {
                 "ownership metadata is not managed by {OWNERSHIP_MANAGER} as a volume"
             ));
         }
-        if self.volume_id != volume.volume_id {
+        if self.volume_id != volume.volume_id.as_str() {
             return Err(anyhow!(
                 "ownership metadata volume_id mismatch: expected {}, got {}",
                 volume.volume_id,
@@ -269,14 +267,6 @@ struct ObservedVolume {
 
 pub(crate) fn device_path(volume: &DesiredVolume) -> PathBuf {
     PathBuf::from(format!("/dev/ublkb{}", volume.device_id))
-}
-
-fn valid_id(id: &str) -> bool {
-    let mut chars = id.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphanumeric())
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
 }
 
 fn parse_state(output: &str) -> State {
@@ -399,7 +389,7 @@ fn observe(expected: &DesiredVolume) -> ObservedVolume {
     };
 
     ObservedVolume {
-        volume_id: expected.volume_id.clone(),
+        volume_id: expected.volume_id.to_string(),
         device,
         device_exists,
         active_state,
@@ -917,7 +907,7 @@ fn reconcile_absent(
             }
         }
         report.changes.push(ReconcileChange {
-            volume_id: expected.volume_id.clone(),
+            volume_id: expected.volume_id.to_string(),
             resource: "volume_runtime",
             device: actual.device.clone(),
             reason: "desired volume state is absent".to_owned(),
@@ -959,7 +949,7 @@ fn reconcile_absent(
         }
     }
     report.changes.push(ReconcileChange {
-        volume_id: expected.volume_id.clone(),
+        volume_id: expected.volume_id.to_string(),
         resource: "volume_backing",
         device: expected.backing_file.display().to_string(),
         reason: "desired volume state is absent with deletion_policy delete".to_owned(),
@@ -987,7 +977,7 @@ fn reconcile_observed(
     for expected in desired {
         let Some(actual) = observed
             .iter()
-            .find(|volume| volume.volume_id == expected.volume_id)
+            .find(|volume| volume.volume_id == expected.volume_id.as_str())
         else {
             report.blockers.push(format!(
                 "volume {} could not be observed",
@@ -1052,7 +1042,7 @@ fn reconcile_observed(
                 }
             }
             report.changes.push(ReconcileChange {
-                volume_id: expected.volume_id.clone(),
+                volume_id: expected.volume_id.to_string(),
                 resource: "volume_backing",
                 device: expected.backing_file.display().to_string(),
                 reason: format!(
@@ -1130,7 +1120,7 @@ fn reconcile_observed(
                 }
             }
             report.changes.push(ReconcileChange {
-                volume_id: expected.volume_id.clone(),
+                volume_id: expected.volume_id.to_string(),
                 resource: "volume_runtime",
                 device: actual.device.clone(),
                 reason: reason.to_owned(),
@@ -1161,7 +1151,7 @@ mod tests {
 
     fn desired_fixture() -> DesiredVolume {
         DesiredVolume {
-            volume_id: "root-volume".to_owned(),
+            volume_id: "root-volume".parse().unwrap(),
             device_id: 0,
             rublk: PathBuf::from("/usr/local/bin/rublk"),
             backing_file: PathBuf::from("/var/lib/iaas/volumes/root.raw"),
@@ -1409,7 +1399,7 @@ mod tests {
         std::fs::set_permissions(&rublk, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(&source, b"immutable template data").unwrap();
         let volume = DesiredVolume {
-            volume_id: "provisioned-root".to_owned(),
+            volume_id: "provisioned-root".parse().unwrap(),
             device_id: 0,
             rublk,
             backing_file: backing.clone(),
@@ -1430,7 +1420,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&ownership).unwrap()).unwrap();
         assert_eq!(metadata.schema_version, OWNERSHIP_SCHEMA_VERSION);
         assert_eq!(metadata.managed_by, OWNERSHIP_MANAGER);
-        assert_eq!(metadata.volume_id, volume.volume_id);
+        assert_eq!(metadata.volume_id, volume.volume_id.as_str());
         assert_eq!(metadata.backing_file, backing);
         assert_eq!(metadata.source_template, source);
         assert!(validate_ownership(&volume).unwrap());

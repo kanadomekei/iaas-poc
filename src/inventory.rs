@@ -177,7 +177,7 @@ mod tests {
         assert_eq!(first.generation, 1);
 
         desired.vms.push(DesiredVm {
-            vm_id: "vm001".to_owned(),
+            vm_id: "vm001".parse().unwrap(),
             dataplane_vm_id: 1,
             tenant_id: 7,
             ipv4: Ipv4Addr::new(172, 30, 0, 11),

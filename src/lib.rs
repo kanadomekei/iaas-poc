@@ -21,6 +21,7 @@ mod app;
 mod atomic_file;
 mod cli;
 mod command;
+mod identity;
 mod inventory;
 mod model;
 mod reconcile_lock;
@@ -190,7 +191,7 @@ impl VmOwnershipMetadata {
         Self {
             schema_version: VM_OWNERSHIP_SCHEMA_VERSION,
             managed_by: VM_OWNERSHIP_MANAGER.to_owned(),
-            vm_id: vm.vm_id.clone(),
+            vm_id: vm.vm_id.to_string(),
             unit: vm_unit(vm),
             tap: vm.tap.clone(),
             tap_ifindex,
@@ -214,7 +215,7 @@ impl VmOwnershipMetadata {
                 "VM ownership metadata is not managed by {VM_OWNERSHIP_MANAGER}"
             ));
         }
-        if self.vm_id != vm.vm_id
+        if self.vm_id != vm.vm_id.as_str()
             || self.unit != vm_unit(vm)
             || self.tap != vm.tap
             || self.dataplane_vm_id != vm.dataplane_vm_id
@@ -603,14 +604,6 @@ fn cmd_observe(json: bool, strict: bool) -> Result<()> {
     Ok(())
 }
 
-fn valid_vm_id(vm_id: &str) -> bool {
-    let mut chars = vm_id.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphanumeric())
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-}
-
 fn valid_tap_name(tap: &str) -> bool {
     !tap.is_empty()
         && tap.len() <= 15
@@ -663,9 +656,6 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
     let mut ipv4s = std::collections::HashSet::new();
     let mut macs = std::collections::HashSet::new();
     for vm in &desired.vms {
-        if !valid_vm_id(&vm.vm_id) {
-            return Err(anyhow!("invalid desired vm_id: {}", vm.vm_id));
-        }
         if !valid_tap_name(&vm.tap) {
             return Err(anyhow!("invalid desired TAP name: {}", vm.tap));
         }
@@ -1278,7 +1268,7 @@ fn reconcile_absent_vm(
             }
         }
         changes.push(ReconcileChange {
-            vm_id: expected.vm_id.clone(),
+            vm_id: expected.vm_id.to_string(),
             resource: "vm_runtime",
             tap: expected.tap.clone(),
             reason: "desired VM state is absent; stop runtime and remove owned network resources"
@@ -1300,7 +1290,7 @@ fn reconcile_absent_vm(
             }
         }
         changes.push(ReconcileChange {
-            vm_id: expected.vm_id.clone(),
+            vm_id: expected.vm_id.to_string(),
             resource: "vm_network",
             tap: expected.tap.clone(),
             reason: "VM runtime is absent but owned cleanup metadata remains".to_owned(),
@@ -1342,7 +1332,9 @@ fn reconcile(
     }
 
     for expected in &desired.vms {
-        let actual = observed.iter().find(|vm| vm.vm_id == expected.vm_id);
+        let actual = observed
+            .iter()
+            .find(|vm| vm.vm_id == expected.vm_id.as_str());
         if !expected.is_present() {
             awaiting_observation |= reconcile_absent_vm(
                 expected,
@@ -1368,7 +1360,7 @@ fn reconcile(
                     }
                 }
                 changes.push(ReconcileChange {
-                    vm_id: expected.vm_id.clone(),
+                    vm_id: expected.vm_id.to_string(),
                     resource: "vm_runtime",
                     tap: expected.tap.clone(),
                     reason: "systemd unit is missing; create TAP and start VM".to_owned(),
@@ -1446,7 +1438,7 @@ fn reconcile(
                 }
             }
             changes.push(ReconcileChange {
-                vm_id: expected.vm_id.clone(),
+                vm_id: expected.vm_id.to_string(),
                 resource: "bpf_vm_registration",
                 tap: expected.tap.clone(),
                 reason,
@@ -1475,7 +1467,7 @@ fn reconcile(
                     }
                 }
                 changes.push(ReconcileChange {
-                    vm_id: expected.vm_id.clone(),
+                    vm_id: expected.vm_id.to_string(),
                     resource: "tc_attachment",
                     tap: expected.tap.clone(),
                     reason: "from_vm is not attached to TAP ingress".to_owned(),
@@ -1504,7 +1496,7 @@ fn reconcile(
                 }
             }
             changes.push(ReconcileChange {
-                vm_id: expected.vm_id.clone(),
+                vm_id: expected.vm_id.to_string(),
                 resource: "egress_policy",
                 tap: expected.tap.clone(),
                 reason: format_sg_diff(&additions, &removals),
@@ -2015,7 +2007,7 @@ mod tests {
             node: DesiredNode::default(),
             volumes: Vec::new(),
             vms: vec![DesiredVm {
-                vm_id: "vm001".to_owned(),
+                vm_id: "vm001".parse().unwrap(),
                 dataplane_vm_id: 1,
                 tenant_id: 7,
                 ipv4: Ipv4Addr::new(172, 30, 0, 11),
@@ -2030,7 +2022,7 @@ mod tests {
 
     fn desired_volume_fixture() -> DesiredVolume {
         DesiredVolume {
-            volume_id: "root-volume".to_owned(),
+            volume_id: "root-volume".parse().unwrap(),
             device_id: 0,
             rublk: PathBuf::from("/usr/local/bin/rublk"),
             backing_file: PathBuf::from("/var/lib/iaas/volumes/root.raw"),
@@ -2118,7 +2110,9 @@ mod tests {
     #[test]
     fn absent_vm_without_runtime_or_owned_resources_converges() {
         let mut desired = desired_fixture();
-        desired.vms[0].vm_id = format!("absent-unit-test-{}", std::process::id());
+        desired.vms[0].vm_id = format!("absent-unit-test-{}", std::process::id())
+            .parse()
+            .unwrap();
         desired.vms[0].tap = format!("tap-abs-{}", std::process::id() % 10000);
         desired.vms[0].state = DesiredVmState::Absent;
         let report = reconcile(&desired, &[], &ObservedSgPolicies::new(), false);
@@ -2131,11 +2125,11 @@ mod tests {
     fn absent_running_vm_without_ownership_is_blocked() {
         let suffix = std::process::id() % 10000;
         let mut desired = desired_fixture();
-        desired.vms[0].vm_id = format!("unowned-absent-{suffix}");
+        desired.vms[0].vm_id = format!("unowned-absent-{suffix}").parse().unwrap();
         desired.vms[0].tap = format!("tap-uno-{suffix}");
         desired.vms[0].state = DesiredVmState::Absent;
         let mut observed = observed_fixture(7).remove(0);
-        observed.vm_id = desired.vms[0].vm_id.clone();
+        observed.vm_id = desired.vms[0].vm_id.to_string();
         observed.unit = vm_unit(&desired.vms[0]);
         observed.description = format!("IaaS VM {}", desired.vms[0].vm_id);
         observed.api_socket = Some(vm_api_socket(&desired.vms[0]).display().to_string());
@@ -2225,7 +2219,7 @@ mod tests {
         desired.vms.insert(
             0,
             DesiredVm {
-                vm_id: "vm002".to_owned(),
+                vm_id: "vm002".parse().unwrap(),
                 dataplane_vm_id: 2,
                 tenant_id: 7,
                 ipv4: Ipv4Addr::new(172, 30, 0, 12),
@@ -2298,7 +2292,7 @@ mod tests {
     fn desired_state_rejects_duplicate_identity() {
         let mut desired = desired_fixture();
         desired.vms.push(DesiredVm {
-            vm_id: "vm002".to_owned(),
+            vm_id: "vm002".parse().unwrap(),
             dataplane_vm_id: 1,
             tenant_id: 7,
             ipv4: Ipv4Addr::new(172, 30, 0, 12),
@@ -2317,7 +2311,7 @@ mod tests {
         desired.volumes = vec![desired_volume_fixture(), desired_volume_fixture()];
         assert!(validate_desired_state(&desired).is_err());
 
-        desired.volumes[1].volume_id = "data-volume".to_owned();
+        desired.volumes[1].volume_id = "data-volume".parse().unwrap();
         assert!(validate_desired_state(&desired).is_err());
 
         desired.volumes[1].device_id = 1;
@@ -2427,7 +2421,7 @@ mod tests {
             schema_version: CURRENT_DESIRED_SCHEMA_VERSION,
             node: DesiredNode::default(),
             volumes: vec![DesiredVolume {
-                volume_id: "future-root".to_owned(),
+                volume_id: "future-root".parse().unwrap(),
                 device_id,
                 rublk,
                 backing_file: directory.join("future.raw"),
@@ -2439,7 +2433,7 @@ mod tests {
                 deletion_policy: volume::DeletionPolicy::Retain,
             }],
             vms: vec![DesiredVm {
-                vm_id: "future-vm".to_owned(),
+                vm_id: "future-vm".parse().unwrap(),
                 dataplane_vm_id: 1,
                 tenant_id: 7,
                 ipv4: Ipv4Addr::new(172, 30, 0, 11),
@@ -2472,7 +2466,7 @@ mod tests {
     fn desired_state_rejects_duplicate_network_identity() {
         let mut desired = desired_fixture();
         desired.vms.push(DesiredVm {
-            vm_id: "vm002".to_owned(),
+            vm_id: "vm002".parse().unwrap(),
             dataplane_vm_id: 2,
             tenant_id: 7,
             ipv4: Ipv4Addr::new(172, 30, 0, 11),
