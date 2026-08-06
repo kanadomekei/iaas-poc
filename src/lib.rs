@@ -1332,11 +1332,28 @@ fn reconcile_absent_vm(
     false
 }
 
+#[cfg(test)]
 fn reconcile(
     desired: &DesiredState,
     observed: &[ObservedVm],
     observed_sg: &ObservedSgPolicies,
     apply: bool,
+) -> ReconcileReport {
+    reconcile_with_deferred_vms(
+        desired,
+        observed,
+        observed_sg,
+        apply,
+        &std::collections::HashSet::new(),
+    )
+}
+
+fn reconcile_with_deferred_vms(
+    desired: &DesiredState,
+    observed: &[ObservedVm],
+    observed_sg: &ObservedSgPolicies,
+    apply: bool,
+    deferred_vm_ids: &std::collections::HashSet<&str>,
 ) -> ReconcileReport {
     let mut changes = Vec::new();
     let mut blockers = Vec::new();
@@ -1366,6 +1383,10 @@ fn reconcile(
                 &mut changes,
                 &mut blockers,
             );
+            continue;
+        }
+        if deferred_vm_ids.contains(expected.vm_id.as_str()) {
+            awaiting_observation = true;
             continue;
         }
         let Some(actual) = actual else {
@@ -1657,6 +1678,26 @@ fn build_action_graph(
         };
         node.depends_on = candidates;
     }
+    loop {
+        let states = nodes
+            .iter()
+            .map(|node| (node.id.clone(), node.state))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut changed = false;
+        for node in &mut nodes {
+            if node.state == ActionState::Satisfied
+                && node.depends_on.iter().any(|dependency| {
+                    states.get(dependency).copied() != Some(ActionState::Satisfied)
+                })
+            {
+                node.state = ActionState::Pending;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     debug_assert!(action::validate_graph(&nodes).is_ok());
     nodes
 }
@@ -1669,6 +1710,35 @@ fn load_desired_state(desired_path: &std::path::Path) -> Result<DesiredState> {
     desired.normalize();
     validate_desired_state(&desired)?;
     Ok(desired)
+}
+
+fn dependent_vm_ids<'a>(
+    desired: &'a DesiredState,
+    changed_volume_ids: &std::collections::HashSet<crate::identity::VolumeId>,
+) -> std::collections::HashSet<&'a str> {
+    let changed_volume_paths = desired
+        .volumes
+        .iter()
+        .filter(|volume| changed_volume_ids.contains(&volume.volume_id))
+        .map(volume::device_path)
+        .collect::<std::collections::HashSet<_>>();
+    desired
+        .vms
+        .iter()
+        .filter(|vm| {
+            vm.launch.as_ref().is_some_and(|launch| {
+                launch.disks.iter().any(|disk| {
+                    disk.volume_ref
+                        .as_ref()
+                        .is_some_and(|volume_id| changed_volume_ids.contains(volume_id))
+                        || disk
+                            .effective_path()
+                            .is_some_and(|path| changed_volume_paths.contains(path))
+                })
+            })
+        })
+        .map(|vm| vm.vm_id.as_str())
+        .collect()
 }
 
 fn reconcile_from_path(
@@ -1695,26 +1765,15 @@ fn reconcile_from_path(
     }
     let volume_report = volume::reconcile(&desired.volumes, apply);
 
-    // A VM may reference /dev/ublkbN.  After creating or recovering a volume,
-    // defer VM work until the next observation cycle instead of racing udev or
-    // launching with a stale pre-volume snapshot.
-    if apply && volume_report.changes.iter().any(|change| change.applied) {
-        let actions = build_action_graph(&desired, &[], &volume_report.changes, apply);
-        let report = ReconcileReport {
-            apply,
-            converged: volume_report.converged,
-            changes: Vec::new(),
-            volume_changes: volume_report.changes,
-            actions,
-            blockers: volume_report.blockers,
-        };
-        if report.blockers.is_empty() {
-            if let Some(inventory_path) = inventory_path {
-                inventory::checkpoint(inventory_path, desired_path, &desired)?;
-            }
-        }
-        return Ok(report);
-    }
+    // A VM that references a volume changed in this cycle must wait for a new
+    // observation. Unrelated VMs remain independently repairable.
+    let changed_volume_ids = volume_report
+        .changes
+        .iter()
+        .filter(|change| apply && change.applied)
+        .map(|change| change.volume_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let deferred_vm_ids = dependent_vm_ids(&desired, &changed_volume_ids);
 
     let observed = observe_vms()?;
     let observed_sg = if desired.vms.is_empty() {
@@ -1731,7 +1790,8 @@ fn reconcile_from_path(
             ObservedSgPolicies::new()
         }
     };
-    let mut report = reconcile(&desired, &observed, &observed_sg, apply);
+    let mut report =
+        reconcile_with_deferred_vms(&desired, &observed, &observed_sg, apply, &deferred_vm_ids);
     report.volume_changes = volume_report.changes;
     report.actions = build_action_graph(&desired, &report.changes, &report.volume_changes, apply);
     report.blockers.extend(volume_report.blockers);
@@ -2743,6 +2803,84 @@ mod tests {
         assert_eq!(runtime.state, action::ActionState::Applied);
         assert_eq!(tc.state, action::ActionState::Blocked);
         assert_eq!(tc.depends_on, vec![runtime.id.clone()]);
+    }
+
+    #[test]
+    fn deferred_volume_consumer_does_not_block_an_unrelated_vm_plan() {
+        let mut desired = desired_fixture();
+        let mut vm002 = desired.vms[0].clone();
+        vm002.vm_id = "vm002".parse().unwrap();
+        vm002.dataplane_vm_id = 2;
+        vm002.ipv4 = Ipv4Addr::new(172, 30, 0, 12);
+        vm002.mac = "52:54:00:00:00:12".to_owned();
+        vm002.tap = "tap-vm002".to_owned();
+        desired.vms.push(vm002);
+
+        let vm001 = observed_fixture(7).remove(0);
+        let mut vm002 = observed_fixture(8).remove(0);
+        vm002.vm_id = "vm002".to_owned();
+        vm002.unit = "iaas-vm-vm002.service".to_owned();
+        vm002.description = "IaaS VM vm002".to_owned();
+        vm002.api_socket = Some("/run/iaas/vm002.sock".to_owned());
+        vm002.taps[0].name = "tap-vm002".to_owned();
+        vm002.taps[0].bpf_vm.as_mut().unwrap().vm_id = 2;
+        vm002.taps[0].bpf_vm.as_mut().unwrap().ipv4 = Ipv4Addr::new(172, 30, 0, 12);
+        vm002.taps[0].bpf_vm.as_mut().unwrap().mac = "52:54:00:00:00:12".to_owned();
+
+        let deferred = std::collections::HashSet::from(["vm001"]);
+        let report = reconcile_with_deferred_vms(
+            &desired,
+            &[vm001, vm002],
+            &ObservedSgPolicies::new(),
+            false,
+            &deferred,
+        );
+        assert!(report
+            .changes
+            .iter()
+            .any(|change| change.vm_id.as_str() == "vm002"));
+        assert!(report
+            .changes
+            .iter()
+            .all(|change| change.vm_id.as_str() != "vm001"));
+        assert!(!report.converged);
+    }
+
+    #[test]
+    fn volume_dependency_matches_typed_and_legacy_disk_references() {
+        let mut desired = desired_fixture();
+        desired.volumes.push(desired_volume_fixture());
+        desired.vms[0].launch = Some(DesiredLaunch {
+            cloud_hypervisor: PathBuf::from("/vmm"),
+            firmware: PathBuf::from("/firmware"),
+            disks: vec![DesiredDisk {
+                path: None,
+                volume_ref: Some("root-volume".parse().unwrap()),
+                resolved_path: None,
+                image_type: None,
+                readonly: false,
+                disable_io_uring: false,
+                disable_aio: false,
+            }],
+            bridge: "br-test".to_owned(),
+            cpus: 1,
+            memory_mib: 128,
+        });
+        desired.normalize();
+        let changed = std::collections::HashSet::from(["root-volume".parse().unwrap()]);
+        assert_eq!(
+            dependent_vm_ids(&desired, &changed),
+            std::collections::HashSet::from(["vm001"])
+        );
+
+        let disk = &mut desired.vms[0].launch.as_mut().unwrap().disks[0];
+        disk.path = Some(PathBuf::from("/dev/ublkb0"));
+        disk.volume_ref = None;
+        desired.normalize();
+        assert_eq!(
+            dependent_vm_ids(&desired, &changed),
+            std::collections::HashSet::from(["vm001"])
+        );
     }
 
     #[test]
