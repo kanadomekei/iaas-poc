@@ -1290,7 +1290,7 @@ fn reconcile_absent_vm(
             }
         }
         changes.push(ReconcileChange {
-            vm_id: expected.vm_id.to_string(),
+            vm_id: expected.vm_id.clone(),
             resource: action::ResourceKind::VmRuntime,
             tap: expected.tap.clone(),
             reason: "desired VM state is absent; stop runtime and remove owned network resources"
@@ -1312,7 +1312,7 @@ fn reconcile_absent_vm(
             }
         }
         changes.push(ReconcileChange {
-            vm_id: expected.vm_id.to_string(),
+            vm_id: expected.vm_id.clone(),
             resource: action::ResourceKind::VmNetwork,
             tap: expected.tap.clone(),
             reason: "VM runtime is absent but owned cleanup metadata remains".to_owned(),
@@ -1382,7 +1382,7 @@ fn reconcile(
                     }
                 }
                 changes.push(ReconcileChange {
-                    vm_id: expected.vm_id.to_string(),
+                    vm_id: expected.vm_id.clone(),
                     resource: action::ResourceKind::VmRuntime,
                     tap: expected.tap.clone(),
                     reason: "systemd unit is missing; create TAP and start VM".to_owned(),
@@ -1460,7 +1460,7 @@ fn reconcile(
                 }
             }
             changes.push(ReconcileChange {
-                vm_id: expected.vm_id.to_string(),
+                vm_id: expected.vm_id.clone(),
                 resource: action::ResourceKind::BpfVmRegistration,
                 tap: expected.tap.clone(),
                 reason,
@@ -1489,7 +1489,7 @@ fn reconcile(
                     }
                 }
                 changes.push(ReconcileChange {
-                    vm_id: expected.vm_id.to_string(),
+                    vm_id: expected.vm_id.clone(),
                     resource: action::ResourceKind::TcAttachment,
                     tap: expected.tap.clone(),
                     reason: "from_vm is not attached to TAP ingress".to_owned(),
@@ -1518,7 +1518,7 @@ fn reconcile(
                 }
             }
             changes.push(ReconcileChange {
-                vm_id: expected.vm_id.to_string(),
+                vm_id: expected.vm_id.clone(),
                 resource: action::ResourceKind::EgressPolicy,
                 tap: expected.tap.clone(),
                 reason: format_sg_diff(&additions, &removals),
@@ -1529,13 +1529,136 @@ fn reconcile(
 
     let converged =
         !awaiting_observation && blockers.is_empty() && changes.iter().all(|change| change.applied);
-    ReconcileReport {
+    let mut report = ReconcileReport {
         apply,
         converged,
         changes,
         volume_changes: Vec::new(),
+        actions: Vec::new(),
         blockers,
+    };
+    report.actions = build_action_graph(desired, &report.changes, &[], apply);
+    report
+}
+
+fn build_action_graph(
+    desired: &DesiredState,
+    vm_changes: &[ReconcileChange],
+    volume_changes: &[volume::ReconcileChange],
+    apply: bool,
+) -> Vec<action::ActionNode> {
+    use action::{ActionId, ActionNode, ActionState, ActionSubject, ResourceKind};
+
+    let change_state = |applied: bool| {
+        if applied {
+            ActionState::Applied
+        } else if apply {
+            ActionState::Blocked
+        } else {
+            ActionState::Pending
+        }
+    };
+    let mut states = volume_changes
+        .iter()
+        .map(|change| {
+            (
+                ActionId {
+                    subject: ActionSubject::Volume(change.volume_id.clone()),
+                    resource: change.resource,
+                },
+                change_state(change.applied),
+            )
+        })
+        .chain(vm_changes.iter().map(|change| {
+            (
+                ActionId {
+                    subject: ActionSubject::Vm(change.vm_id.clone()),
+                    resource: change.resource,
+                },
+                change_state(change.applied),
+            )
+        }))
+        .collect::<std::collections::HashMap<_, _>>();
+
+    let mut ids = Vec::new();
+    for volume in &desired.volumes {
+        for resource in [ResourceKind::VolumeBacking, ResourceKind::VolumeRuntime] {
+            ids.push(ActionId {
+                subject: ActionSubject::Volume(volume.volume_id.clone()),
+                resource,
+            });
+        }
     }
+    for vm in &desired.vms {
+        ids.push(ActionId {
+            subject: ActionSubject::Vm(vm.vm_id.clone()),
+            resource: ResourceKind::VmRuntime,
+        });
+        if vm.is_present() {
+            for resource in [
+                ResourceKind::BpfVmRegistration,
+                ResourceKind::TcAttachment,
+                ResourceKind::EgressPolicy,
+            ] {
+                ids.push(ActionId {
+                    subject: ActionSubject::Vm(vm.vm_id.clone()),
+                    resource,
+                });
+            }
+        }
+    }
+    ids.extend(states.keys().cloned());
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
+    let mut nodes = ids
+        .into_iter()
+        .map(|id| ActionNode {
+            state: states.remove(&id).unwrap_or(ActionState::Satisfied),
+            id,
+            depends_on: Vec::new(),
+        })
+        .collect::<Vec<_>>();
+
+    for node in &mut nodes {
+        let candidates = match (&node.id.subject, node.id.resource) {
+            (ActionSubject::Volume(volume_id), ResourceKind::VolumeRuntime) => vec![ActionId {
+                subject: ActionSubject::Volume(volume_id.clone()),
+                resource: ResourceKind::VolumeBacking,
+            }],
+            (ActionSubject::Vm(vm_id), ResourceKind::VmRuntime) => desired
+                .vms
+                .iter()
+                .find(|vm| &vm.vm_id == vm_id)
+                .into_iter()
+                .flat_map(|vm| vm.launch.iter())
+                .flat_map(|launch| &launch.disks)
+                .filter_map(|disk| disk.volume_ref.clone())
+                .map(|volume_id| ActionId {
+                    subject: ActionSubject::Volume(volume_id),
+                    resource: ResourceKind::VolumeRuntime,
+                })
+                .collect(),
+            (ActionSubject::Vm(vm_id), ResourceKind::VmNetwork) => vec![ActionId {
+                subject: ActionSubject::Vm(vm_id.clone()),
+                resource: ResourceKind::VmRuntime,
+            }],
+            (
+                ActionSubject::Vm(vm_id),
+                ResourceKind::BpfVmRegistration
+                | ResourceKind::TcAttachment
+                | ResourceKind::EgressPolicy,
+            ) => {
+                vec![ActionId {
+                    subject: ActionSubject::Vm(vm_id.clone()),
+                    resource: ResourceKind::VmRuntime,
+                }]
+            }
+            _ => Vec::new(),
+        };
+        node.depends_on = candidates;
+    }
+    debug_assert!(action::validate_graph(&nodes).is_ok());
+    nodes
 }
 
 fn load_desired_state(desired_path: &std::path::Path) -> Result<DesiredState> {
@@ -1576,11 +1699,13 @@ fn reconcile_from_path(
     // defer VM work until the next observation cycle instead of racing udev or
     // launching with a stale pre-volume snapshot.
     if apply && volume_report.changes.iter().any(|change| change.applied) {
+        let actions = build_action_graph(&desired, &[], &volume_report.changes, apply);
         let report = ReconcileReport {
             apply,
             converged: volume_report.converged,
             changes: Vec::new(),
             volume_changes: volume_report.changes,
+            actions,
             blockers: volume_report.blockers,
         };
         if report.blockers.is_empty() {
@@ -1608,6 +1733,7 @@ fn reconcile_from_path(
     };
     let mut report = reconcile(&desired, &observed, &observed_sg, apply);
     report.volume_changes = volume_report.changes;
+    report.actions = build_action_graph(&desired, &report.changes, &report.volume_changes, apply);
     report.blockers.extend(volume_report.blockers);
     report.converged = report.converged && volume_report.converged && report.blockers.is_empty();
     if apply && report.blockers.is_empty() {
@@ -2268,7 +2394,7 @@ mod tests {
         assert_eq!(report.blockers.len(), 1);
         assert!(report.blockers[0].contains("vm002"));
         assert_eq!(report.changes.len(), 1);
-        assert_eq!(report.changes[0].vm_id, "vm001");
+        assert_eq!(report.changes[0].vm_id.as_str(), "vm001");
         assert!(report.changes[0].reason.contains("tenant=99"));
     }
 
@@ -2583,6 +2709,40 @@ mod tests {
         desired.schema_version = CURRENT_DESIRED_SCHEMA_VERSION;
         desired.node.node_id = Some("invalid/node".to_owned());
         assert!(validate_desired_state(&desired).is_err());
+    }
+
+    #[test]
+    fn action_graph_orders_vm_dataplane_after_runtime() {
+        let desired = desired_fixture();
+        let changes = vec![
+            ReconcileChange {
+                vm_id: "vm001".parse().unwrap(),
+                resource: action::ResourceKind::VmRuntime,
+                tap: "tap-vm001".to_owned(),
+                reason: "runtime".to_owned(),
+                applied: true,
+            },
+            ReconcileChange {
+                vm_id: "vm001".parse().unwrap(),
+                resource: action::ResourceKind::TcAttachment,
+                tap: "tap-vm001".to_owned(),
+                reason: "dataplane".to_owned(),
+                applied: false,
+            },
+        ];
+        let graph = build_action_graph(&desired, &changes, &[], true);
+        assert!(action::validate_graph(&graph).is_ok());
+        let runtime = graph
+            .iter()
+            .find(|node| node.id.resource == action::ResourceKind::VmRuntime)
+            .unwrap();
+        let tc = graph
+            .iter()
+            .find(|node| node.id.resource == action::ResourceKind::TcAttachment)
+            .unwrap();
+        assert_eq!(runtime.state, action::ActionState::Applied);
+        assert_eq!(tc.state, action::ActionState::Blocked);
+        assert_eq!(tc.depends_on, vec![runtime.id.clone()]);
     }
 
     #[test]
