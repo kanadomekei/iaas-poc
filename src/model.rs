@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::action::ResourceKind;
-use crate::identity::{VmId, VolumeId};
+use crate::identity::{NetworkId, VmId, VolumeId};
+use crate::network::DesiredNetwork;
 use crate::volume::{DesiredVolume, ReconcileChange as VolumeReconcileChange};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -36,6 +37,8 @@ pub(crate) struct DesiredState {
     #[serde(default)]
     pub(crate) node: DesiredNode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) networks: Vec<DesiredNetwork>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) volumes: Vec<DesiredVolume>,
     pub(crate) vms: Vec<DesiredVm>,
 }
@@ -50,6 +53,11 @@ impl DesiredState {
             .iter()
             .map(|volume| (volume.volume_id.clone(), crate::volume::device_path(volume)))
             .collect::<std::collections::HashMap<_, _>>();
+        let network_bridges = self
+            .networks
+            .iter()
+            .map(|network| (network.network_id.clone(), network.bridge.clone()))
+            .collect::<std::collections::HashMap<_, _>>();
         for disk in self
             .vms
             .iter_mut()
@@ -60,6 +68,12 @@ impl DesiredState {
                 .volume_ref
                 .as_ref()
                 .and_then(|volume_id| volume_paths.get(volume_id).cloned());
+        }
+        for launch in self.vms.iter_mut().filter_map(|vm| vm.launch.as_mut()) {
+            launch.resolved_bridge = launch
+                .network_ref
+                .as_ref()
+                .and_then(|network_id| network_bridges.get(network_id).cloned());
         }
     }
 }
@@ -107,9 +121,20 @@ pub(crate) struct DesiredLaunch {
     pub(crate) cloud_hypervisor: PathBuf,
     pub(crate) firmware: PathBuf,
     pub(crate) disks: Vec<DesiredDisk>,
-    pub(crate) bridge: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bridge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) network_ref: Option<NetworkId>,
+    #[serde(skip)]
+    pub(crate) resolved_bridge: Option<String>,
     pub(crate) cpus: u16,
     pub(crate) memory_mib: u64,
+}
+
+impl DesiredLaunch {
+    pub(crate) fn bridge_name(&self) -> Option<&str> {
+        self.resolved_bridge.as_deref().or(self.bridge.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -173,6 +198,8 @@ pub(crate) struct ReconcileReport {
     pub(crate) changes: Vec<ReconcileChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) volume_changes: Vec<VolumeReconcileChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) network_changes: Vec<crate::network::ReconcileChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) actions: Vec<crate::action::ActionNode>,
     pub(crate) blockers: Vec<String>,

@@ -8,6 +8,7 @@ use std::fmt;
 pub(crate) enum ResourceKind {
     VolumeBacking,
     VolumeRuntime,
+    NetworkBridge,
     VmRuntime,
     VmNetwork,
     BpfVmRegistration,
@@ -20,6 +21,7 @@ pub(crate) enum ResourceKind {
 pub(crate) enum ActionSubject {
     Vm(crate::identity::VmId),
     Volume(crate::identity::VolumeId),
+    Network(crate::identity::NetworkId),
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
@@ -88,6 +90,7 @@ impl ResourceKind {
         match self {
             Self::VolumeBacking => "volume_backing",
             Self::VolumeRuntime => "volume_runtime",
+            Self::NetworkBridge => "network_bridge",
             Self::VmRuntime => "vm_runtime",
             Self::VmNetwork => "vm_network",
             Self::BpfVmRegistration => "bpf_vm_registration",

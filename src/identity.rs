@@ -65,6 +65,7 @@ macro_rules! resource_id {
 
 resource_id!(VmId, "vm_id");
 resource_id!(VolumeId, "volume_id");
+resource_id!(NetworkId, "network_id");
 
 #[cfg(test)]
 mod tests {
