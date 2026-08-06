@@ -279,6 +279,12 @@ identityが一致しないTAPは自動停止・削除しない。VMのdiskファ
 削除しない。`/run/iaas`はsystemdの`RuntimeDirectoryPreserve=yes`でAgentの停止・再起動を越えて
 保持し、マシン再起動時にのみ破棄される。
 
+Agentが作るCloud Hypervisor・ublk transient unitには共通のsystemd hardeningを適用する。
+`NoNewPrivileges`、kernel/control-group保護、namespace・SUID/SGID・realtime制限、native syscall ABI、
+`TasksMax=512`、`LimitNOFILE=65536`、`OOMPolicy=stop`を設定し、capability bounding setはVMを
+`CAP_NET_ADMIN`、ublk serverを`CAP_SYS_ADMIN`に限定する。常駐Agent自身にも同じresource上限を設定し、
+ublk lifecycle操作に必要な`CAP_SYS_ADMIN`を明示する。
+
 `write-desired`は起動前提となる実行ファイル・firmware・disk・bridgeの存在も確認する。agentは
 missing unitに対しTAP作成、bridge接続、eBPF attach/VM・SG登録、transient service起動を行う。
 途中失敗時は追加したBPF/SG状態とTAPをロールバックする。既存TAPは所有権を判断できないため

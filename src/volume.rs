@@ -3,6 +3,7 @@
 use crate::action::ResourceKind;
 use crate::command::{checked, collect_systemd_unit, stdout, systemd_properties};
 use crate::identity::VolumeId;
+use crate::systemd_unit;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -702,7 +703,9 @@ fn start(volume: &DesiredVolume) -> Result<()> {
         .arg(format!(
             "--description=IaaS ublk volume {}",
             volume.volume_id
-        ))
+        ));
+    systemd_unit::harden(&mut start, "CAP_SYS_ADMIN");
+    start
         .arg("--")
         .arg(&volume.rublk)
         .args(["add", "loop", "--number"])
@@ -743,7 +746,9 @@ fn recover(volume: &DesiredVolume) -> Result<()> {
         .arg(format!(
             "--description=Recovered IaaS ublk volume {}",
             volume.volume_id
-        ))
+        ));
+    systemd_unit::harden(&mut recover, "CAP_SYS_ADMIN");
+    recover
         .arg("--")
         .arg(&volume.rublk)
         .args(["recover", "--number"])
