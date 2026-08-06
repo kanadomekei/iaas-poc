@@ -130,10 +130,7 @@ pub(crate) struct ReconcileReport {
 }
 
 fn ownership_path(desired: &DesiredOverlay) -> PathBuf {
-    Path::new("/run/iaas").join(format!(
-        "overlay-{}.vmswitch-owner.json",
-        desired.overlay_id
-    ))
+    crate::node_runtime::overlay_ownership(&desired.overlay_id)
 }
 
 fn read_ownership(desired: &DesiredOverlay) -> Result<Option<Ownership>> {
@@ -313,7 +310,7 @@ pub(crate) fn reconcile(desired: Option<&DesiredOverlay>, apply: bool) -> Reconc
     };
 
     if !desired.is_present() {
-        let config_is_set = if Path::new("/sys/fs/bpf/vmswitch/dataplane_config").exists() {
+        let config_is_set = if crate::node_runtime::bpf_pin_path("dataplane_config").exists() {
             match crate::dataplane_config::read() {
                 Ok(config) => config.vxlan_ifindex != 0,
                 Err(error) => {
@@ -340,7 +337,7 @@ pub(crate) fn reconcile(desired: Option<&DesiredOverlay>, apply: bool) -> Reconc
                     if exists {
                         delete_link(desired)?;
                     }
-                    if Path::new("/sys/fs/bpf/vmswitch/dataplane_config").exists() {
+                    if crate::node_runtime::bpf_pin_path("dataplane_config").exists() {
                         crate::dataplane_config::set_vxlan_ifindex(0)?;
                     }
                     if ownership.is_some() {

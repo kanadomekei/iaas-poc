@@ -108,10 +108,7 @@ pub(crate) struct ReconcileReport {
 }
 
 fn ownership_path(network: &DesiredNetwork) -> PathBuf {
-    PathBuf::from("/run/iaas").join(format!(
-        "network-{}.vmswitch-owner.json",
-        network.network_id
-    ))
+    crate::node_runtime::network_ownership(&network.network_id)
 }
 
 fn read_ownership(network: &DesiredNetwork) -> Result<Option<Ownership>> {

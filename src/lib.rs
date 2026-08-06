@@ -28,6 +28,7 @@ mod identity;
 mod inventory;
 mod model;
 mod network;
+mod node_runtime;
 mod overlay;
 mod reconcile_lock;
 mod remote_endpoint;
@@ -47,7 +48,6 @@ use aya::programs::tc::{NlOptions, TcAttachOptions};
 use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::{EbpfLoader, Pod};
 
-const PIN_PATH: &str = "/sys/fs/bpf/vmswitch";
 const VM_OWNERSHIP_SCHEMA_VERSION: u32 = 1;
 const VM_OWNERSHIP_MANAGER: &str = "vmswitch";
 // NOTE: include_bytes! はアライメント 1 の static を作るため、object クレートの
@@ -125,7 +125,10 @@ fn systemd_vm_units(output: &str) -> Vec<String> {
     output
         .lines()
         .filter_map(|line| line.split_whitespace().next())
-        .filter(|unit| unit.starts_with("iaas-vm-") && unit.ends_with(".service"))
+        .filter(|unit| {
+            unit.starts_with(node_runtime::VM_UNIT_PREFIX)
+                && unit.ends_with(node_runtime::VM_UNIT_SUFFIX)
+        })
         .map(str::to_owned)
         .collect()
 }
@@ -233,15 +236,15 @@ impl VmOwnershipMetadata {
 }
 
 fn vm_unit(vm: &DesiredVm) -> String {
-    format!("iaas-vm-{}.service", vm.vm_id)
+    node_runtime::vm_unit(&vm.vm_id)
 }
 
 fn vm_api_socket(vm: &DesiredVm) -> PathBuf {
-    PathBuf::from("/run/iaas").join(format!("{}.sock", vm.vm_id))
+    node_runtime::vm_api_socket(&vm.vm_id)
 }
 
 fn vm_ownership_path(vm: &DesiredVm) -> PathBuf {
-    PathBuf::from("/run/iaas").join(format!("{}.vmswitch-owner.json", vm.vm_id))
+    node_runtime::vm_ownership(&vm.vm_id)
 }
 
 fn read_vm_ownership(vm: &DesiredVm) -> Result<Option<VmOwnershipMetadata>> {
@@ -456,7 +459,11 @@ fn observe_vms() -> Result<Vec<ObservedVm>> {
         "--no-legend",
         "--plain",
         "--no-pager",
-        "iaas-vm-*.service",
+        &format!(
+            "{}*{}",
+            node_runtime::VM_UNIT_PREFIX,
+            node_runtime::VM_UNIT_SUFFIX
+        ),
     ]);
     let units = systemd_vm_units(&command_stdout(list, "systemctl list-units")?);
     let mut observed = Vec::with_capacity(units.len());
@@ -464,8 +471,8 @@ fn observe_vms() -> Result<Vec<ObservedVm>> {
 
     for unit in units {
         let vm_id = unit
-            .strip_prefix("iaas-vm-")
-            .and_then(|value| value.strip_suffix(".service"))
+            .strip_prefix(node_runtime::VM_UNIT_PREFIX)
+            .and_then(|value| value.strip_suffix(node_runtime::VM_UNIT_SUFFIX))
             .unwrap_or(&unit)
             .to_owned();
         let mut show = Command::new("systemctl");
@@ -1084,7 +1091,7 @@ fn should_observe_sg_policies(observed_vm_count: usize, sg_map_exists: bool) -> 
 }
 
 fn pinned_map_exists(name: &str) -> Result<bool> {
-    let path = PathBuf::from(PIN_PATH).join(name);
+    let path = node_runtime::bpf_pin_path(name);
     match std::fs::symlink_metadata(&path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -1171,8 +1178,9 @@ fn launch_vm(vm: &DesiredVm) -> Result<()> {
             allow_vm(vm.dataplane_vm_id, cidr)?;
         }
 
-        let api_directory = PathBuf::from("/run/iaas");
-        std::fs::create_dir_all(&api_directory).context("create /run/iaas")?;
+        let api_directory = PathBuf::from(node_runtime::RUNTIME_DIR);
+        std::fs::create_dir_all(&api_directory)
+            .with_context(|| format!("create {}", node_runtime::RUNTIME_DIR))?;
         let api_socket = vm_api_socket(vm);
         if api_socket.exists() {
             std::fs::remove_file(&api_socket)
@@ -1183,7 +1191,7 @@ fn launch_vm(vm: &DesiredVm) -> Result<()> {
 
         let mut start = Command::new("systemd-run");
         start
-            .arg(format!("--unit=iaas-vm-{}.service", vm.vm_id))
+            .arg(format!("--unit={}", node_runtime::vm_unit(&vm.vm_id)))
             .arg("--slice=iaas.slice")
             .arg("--service-type=exec")
             .arg("--collect")
@@ -1580,8 +1588,8 @@ fn reconcile_with_deferred_vms(
                 });
             } else {
                 blockers.push(format!(
-                    "expected systemd unit iaas-vm-{}.service is not running and has no launch specification",
-                    expected.vm_id
+                    "expected systemd unit {} is not running and has no launch specification",
+                    node_runtime::vm_unit(&expected.vm_id)
                 ));
             }
             continue;
@@ -2025,7 +2033,7 @@ fn reconcile_from_path(
     apply: bool,
 ) -> Result<ReconcileReport> {
     let _reconcile_guard = apply
-        .then(|| reconcile_lock::Guard::acquire(std::path::Path::new(reconcile_lock::DEFAULT_PATH)))
+        .then(|| reconcile_lock::Guard::acquire(&reconcile_lock::default_path()))
         .transpose()?;
     let desired = load_desired_state(desired_path)?;
     if apply {
@@ -2281,11 +2289,11 @@ fn cmd_attach(
     if devs.is_empty() && vxlan.is_none() {
         return Err(anyhow!("attach requires at least one --dev or --vxlan"));
     }
-    std::fs::create_dir_all(PIN_PATH).ok();
-    dataplane_manifest::prepare(std::path::Path::new(PIN_PATH), BPF_OBJ)?;
+    std::fs::create_dir_all(node_runtime::BPF_PIN_DIR).ok();
+    dataplane_manifest::prepare(std::path::Path::new(node_runtime::BPF_PIN_DIR), BPF_OBJ)?;
 
     let mut ebpf = EbpfLoader::new()
-        .map_pin_path(PIN_PATH)
+        .map_pin_path(node_runtime::BPF_PIN_DIR)
         .load(BPF_OBJ)
         .context("failed to load BPF object")?;
 
@@ -2341,7 +2349,7 @@ fn cmd_attach(
         log::info!("attached from_overlay to {dev} (ingress)");
     }
 
-    log::info!("maps pinned under {PIN_PATH}");
+    log::info!("maps pinned under {}", node_runtime::BPF_PIN_DIR);
     dataplane_manifest::activate(BPF_OBJ)?;
 
     if daemon {
@@ -2372,8 +2380,8 @@ fn ctrlc_handler(tx: std::sync::mpsc::Sender<()>) {
 }
 
 fn pinned_map_data(name: &str) -> Result<MapData> {
-    dataplane_manifest::validate(std::path::Path::new(PIN_PATH), BPF_OBJ)?;
-    let path = PathBuf::from(PIN_PATH).join(name);
+    dataplane_manifest::validate(std::path::Path::new(node_runtime::BPF_PIN_DIR), BPF_OBJ)?;
+    let path = node_runtime::bpf_pin_path(name);
     MapData::from_pin(&path)
         .with_context(|| format!("open pinned map {}: attach していますか?", path.display()))
 }

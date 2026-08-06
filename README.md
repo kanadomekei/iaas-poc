@@ -14,6 +14,7 @@ iaas-poc/
 ├── src/cli.rs             # CLI定義とパーステスト
 ├── src/command.rs         # 外部command・systemd共通処理
 ├── src/model.rs           # desired/observed/reconcileのデータ型
+├── src/node_runtime.rs    # runtime directory・BPF pin・VM unitの信頼済み配置
 ├── src/volume.rs          # ublk volumeの型・観測・provision・復旧
 ├── build.rs               # BPF の自動ビルド (clang -target bpf → llvm-strip -g)
 ├── scripts/start-cloud-hypervisor.sh # systemd transient serviceでVM起動
@@ -324,8 +325,8 @@ ublk lifecycle操作に必要な`CAP_SYS_ADMIN`を明示する。
 `write-desired`は起動前提となる実行ファイル・firmware・disk・bridgeの存在も確認する。agentは
 missing unitに対しTAP作成、bridge接続、eBPF attach/VM・SG登録、transient service起動を行う。
 途中失敗時は追加したBPF/SG状態とTAPをロールバックする。既存TAPは所有権を判断できないため
-自動再利用せずblocking driftにする。現在この自動起動はbridge modeのみを対象とし、diskの
-作成・削除、VXLAN設定の自動化は含まない。
+自動再利用せずblocking driftにする。VM起動はbridge modeを対象とし、diskは宣言済みvolumeを
+`volume_ref`で参照する。bridge、VXLAN、remote endpoint、BPF runtime設定もdesiredから調停する。
 
 `write-desired`は入力をデシリアライズして検証してから、一時ファイルの`fsync`、`rename`、
 親ディレクトリの`fsync`という順で更新する。`agent`は各周期でファイルを開き直すため、
@@ -337,6 +338,9 @@ missing unitに対しTAP作成、bridge接続、eBPF attach/VM・SG登録、tran
 コマンドは既定30秒のdeadline、stdout/stderr各1MiBの取得上限、子孫を含むprocess group停止を
 共通executorで適用し、応答しない`systemctl`、`rublk`、`ip`、`tc`でagent全体が永久停止することを
 防ぐ。desiredとnode inventoryのatomic JSON置換も同じ実装を使用する。
+`/run/iaas`配下のsocket・所有checkpoint・lock・dataplane manifest、`/sys/fs/bpf/vmswitch`配下の
+pinned map、`iaas-vm-*.service`というunit namespaceは`node_runtime`の信頼済みlayoutへ集約している。
+これらはクラスタから渡されるdesiredには含めず、ホスト資源の所有権判定と同じtrust domainに置く。
 
 reconcileのJSON reportは互換用の`changes`・`volume_changes`に加えて、typed `actions` DAGを返す。
 各nodeはVMまたはvolumeをsubjectとする安定したID、resource種別、`depends_on`、`satisfied`・`pending`・

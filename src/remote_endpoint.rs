@@ -7,9 +7,6 @@ use aya::maps::{HashMap as BpfHashMap, Map, MapData};
 use aya::Pod;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
-
-const PIN_PATH: &str = "/sys/fs/bpf/vmswitch";
 const MAP_NAME: &str = "remote_by_ip";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -45,8 +42,11 @@ pub(crate) struct ReconcileReport {
 }
 
 fn open_map() -> Result<BpfHashMap<MapData, u32, RemoteMeta>> {
-    crate::dataplane_manifest::validate(PathBuf::from(PIN_PATH).as_path(), crate::BPF_OBJ)?;
-    let path = PathBuf::from(PIN_PATH).join(MAP_NAME);
+    crate::dataplane_manifest::validate(
+        std::path::Path::new(crate::node_runtime::BPF_PIN_DIR),
+        crate::BPF_OBJ,
+    )?;
+    let path = crate::node_runtime::bpf_pin_path(MAP_NAME);
     let map = Map::HashMap(
         MapData::from_pin(&path).with_context(|| format!("open pinned map {}", path.display()))?,
     );
@@ -141,7 +141,7 @@ pub(crate) fn reconcile(
         }
     };
 
-    if !PathBuf::from(PIN_PATH).join(MAP_NAME).exists() {
+    if !crate::node_runtime::bpf_pin_path(MAP_NAME).exists() {
         return ReconcileReport {
             converged: desired_entries.is_empty(),
             changes: Vec::new(),
