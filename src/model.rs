@@ -3,6 +3,7 @@
 use crate::action::ResourceKind;
 use crate::identity::{NetworkId, VmId, VolumeId};
 use crate::network::DesiredNetwork;
+use crate::remote_endpoint::DesiredRemoteEndpoint;
 use crate::volume::{DesiredVolume, ReconcileChange as VolumeReconcileChange};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -38,6 +39,10 @@ pub(crate) struct DesiredState {
     pub(crate) node: DesiredNode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) networks: Vec<DesiredNetwork>,
+    /// `None` preserves CLI-managed remote entries. `Some` makes the list
+    /// authoritative, including `Some(vec![])` which removes every entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remote_endpoints: Option<Vec<DesiredRemoteEndpoint>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) volumes: Vec<DesiredVolume>,
     pub(crate) vms: Vec<DesiredVm>,
@@ -200,6 +205,8 @@ pub(crate) struct ReconcileReport {
     pub(crate) volume_changes: Vec<VolumeReconcileChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) network_changes: Vec<crate::network::ReconcileChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) remote_endpoint_changes: Vec<crate::remote_endpoint::ReconcileChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) actions: Vec<crate::action::ActionNode>,
     pub(crate) blockers: Vec<String>,

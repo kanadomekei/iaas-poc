@@ -220,7 +220,15 @@ cat >"$DESIRED_SOURCE" <<EOF
     {
       "network_id": "managed-test",
       "bridge": "$MANAGED_BRIDGE",
+      "tenant_id": $TENANT,
       "mtu": 1500
+    }
+  ],
+  "remote_endpoints": [
+    {
+      "network_ref": "managed-test",
+      "ipv4": "172.30.0.99",
+      "vtep": "192.0.2.20"
     }
   ],
   "vms": [
@@ -741,8 +749,24 @@ else
 fi
 
 info "T7: 宣言networkのabsent lifecycle"
-jq '(.networks[] | select(.network_id == "managed-test") | .state) = "absent"' \
-  "$VM2_ABSENT" >"$RUN_DIR/network-absent.json"
+jq '(.remote_endpoints[0].vtep) = "192.0.2.21"' \
+  "$VM2_ABSENT" >"$RUN_DIR/remote-updated.json"
+REMOTE_UPDATE_REPORT=$(
+  "$BIN" reconcile --desired "$RUN_DIR/remote-updated.json" --apply --json
+)
+if jq -e \
+  'any(.remote_endpoint_changes[]?;
+     .ipv4 == "172.30.0.99" and .network_ref == "managed-test" and .applied)' \
+  <<<"$REMOTE_UPDATE_REPORT" >/dev/null; then
+  ok "remote endpointのVTEP driftを宣言状態へ更新した"
+else
+  ng "remote endpointのVTEP driftを修復できない"
+  echo "$REMOTE_UPDATE_REPORT"
+fi
+
+jq '(.networks[] | select(.network_id == "managed-test") | .state) = "absent"
+    | .remote_endpoints = []' \
+  "$RUN_DIR/remote-updated.json" >"$RUN_DIR/network-absent.json"
 "$BIN" write-desired \
   --from "$RUN_DIR/network-absent.json" \
   --out "$DESIRED_STATE" >/dev/null
@@ -753,6 +777,10 @@ if jq -e \
   'any(.network_changes[]?;
      .network_id == "managed-test" and .resource == "network_bridge" and .applied)' \
   <<<"$NETWORK_DELETE_REPORT" >/dev/null \
+  && jq -e \
+    'any(.remote_endpoint_changes[]?;
+       .ipv4 == "172.30.0.99" and (.network_ref == null) and .applied)' \
+    <<<"$NETWORK_DELETE_REPORT" >/dev/null \
   && [ ! -e "/sys/class/net/$MANAGED_BRIDGE" ] \
   && [ ! -e "/run/iaas/network-managed-test.vmswitch-owner.json" ]; then
   ok "所有bridgeをnetwork state=absentで削除した"

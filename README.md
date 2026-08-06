@@ -249,9 +249,16 @@ bridgeはtop-level `networks`で宣言できる。missing bridgeはAgentが作�
 
 ```json
 "networks": [
-  { "network_id": "tenant-a", "bridge": "br-tenant-a", "mtu": 1500 }
+  { "network_id": "tenant-a", "bridge": "br-tenant-a", "tenant_id": 7, "mtu": 1500 }
+],
+"remote_endpoints": [
+  { "network_ref": "tenant-a", "ipv4": "10.0.0.99", "vtep": "192.0.2.20" }
 ]
 ```
+
+`remote_endpoints`はnetworkの`tenant_id`からBPF overlay metadataを生成し、追加・VTEP変更・削除を
+`remote_by_ip` mapへ収束させる。フィールド自体を省略すると従来の`add-remote-vm`管理を保持し、
+空配列を明示するとmapを空へ収束させる。重複IP、存在しない／absent network参照、tenant未設定は拒否する。
 
 既存のfirmware・disk・networkからmissing VMを起動する場合は、そのVMに`launch`を明示する:
 

@@ -9,6 +9,7 @@ pub(crate) enum ResourceKind {
     VolumeBacking,
     VolumeRuntime,
     NetworkBridge,
+    RemoteEndpoint,
     VmRuntime,
     VmNetwork,
     BpfVmRegistration,
@@ -22,6 +23,7 @@ pub(crate) enum ActionSubject {
     Vm(crate::identity::VmId),
     Volume(crate::identity::VolumeId),
     Network(crate::identity::NetworkId),
+    RemoteEndpoint(std::net::Ipv4Addr),
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
@@ -91,6 +93,7 @@ impl ResourceKind {
             Self::VolumeBacking => "volume_backing",
             Self::VolumeRuntime => "volume_runtime",
             Self::NetworkBridge => "network_bridge",
+            Self::RemoteEndpoint => "remote_endpoint",
             Self::VmRuntime => "vm_runtime",
             Self::VmNetwork => "vm_network",
             Self::BpfVmRegistration => "bpf_vm_registration",
