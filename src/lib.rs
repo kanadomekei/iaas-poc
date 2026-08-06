@@ -713,12 +713,27 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
                 return Err(anyhow!("launch disks must not be empty for {}", vm.vm_id));
             }
             for disk in &launch.disks {
-                validate_launch_path(&vm.vm_id, "disk", &disk.path)?;
-                if vm.is_present() && absent_volume_devices.contains(&disk.path) {
+                if disk.path.is_some() == disk.volume_ref.is_some() {
+                    return Err(anyhow!(
+                        "launch disk for {} must specify exactly one of path or volume_ref",
+                        vm.vm_id
+                    ));
+                }
+                let path = disk.effective_path().ok_or_else(|| {
+                    anyhow!(
+                        "launch disk for {} references unknown volume {}",
+                        vm.vm_id,
+                        disk.volume_ref
+                            .as_ref()
+                            .map_or("<missing>", |volume_id| volume_id.as_str())
+                    )
+                })?;
+                validate_launch_path(&vm.vm_id, "disk", path)?;
+                if vm.is_present() && absent_volume_devices.contains(path) {
                     return Err(anyhow!(
                         "VM {} launch disk references a volume whose desired state is absent: {}",
                         vm.vm_id,
-                        disk.path.display()
+                        path.display()
                     ));
                 }
             }
@@ -789,17 +804,20 @@ fn validate_launch_prerequisites_allowing(
         ));
     }
     for disk in &launch.disks {
-        let metadata = match std::fs::metadata(&disk.path) {
+        let path = disk
+            .effective_path()
+            .ok_or_else(|| anyhow!("launch disk for {} has no resolved path", vm.vm_id))?;
+        let metadata = match std::fs::metadata(path) {
             Ok(metadata) => metadata,
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
-                    && allowed_missing_disks.contains(&disk.path) =>
+                    && allowed_missing_disks.contains(path) =>
             {
                 continue;
             }
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!("stat launch disk for {}: {}", vm.vm_id, disk.path.display())
+                    format!("stat launch disk for {}: {}", vm.vm_id, path.display())
                 });
             }
         };
@@ -807,7 +825,7 @@ fn validate_launch_prerequisites_allowing(
             return Err(anyhow!(
                 "launch disk is not a regular file or block device for {}: {}",
                 vm.vm_id,
-                disk.path.display()
+                path.display()
             ));
         }
     }
@@ -1056,7 +1074,10 @@ fn launch_vm(vm: &DesiredVm) -> Result<()> {
 }
 
 fn cloud_hypervisor_disk_arg(disk: &DesiredDisk) -> String {
-    let mut value = format!("path={}", disk.path.display());
+    let path = disk
+        .effective_path()
+        .expect("desired disk path must be validated before rendering");
+    let mut value = format!("path={}", path.display());
     if let Some(image_type) = disk.image_type {
         value.push_str(",image_type=");
         value.push_str(image_type.as_str());
@@ -1521,7 +1542,7 @@ fn load_desired_state(desired_path: &std::path::Path) -> Result<DesiredState> {
         .with_context(|| format!("read desired state {}", desired_path.display()))?;
     let mut desired: DesiredState = serde_json::from_slice(&bytes)
         .with_context(|| format!("parse desired state {}", desired_path.display()))?;
-    desired.normalize_legacy_schema();
+    desired.normalize();
     validate_desired_state(&desired)?;
     Ok(desired)
 }
@@ -2193,7 +2214,9 @@ mod tests {
             cloud_hypervisor: PathBuf::from("/usr/bin/cloud-hypervisor"),
             firmware: PathBuf::from("/var/lib/iaas/firmware"),
             disks: vec![DesiredDisk {
-                path: PathBuf::from("/var/lib/iaas/vm001.raw"),
+                path: Some(PathBuf::from("/var/lib/iaas/vm001.raw")),
+                volume_ref: None,
+                resolved_path: None,
                 image_type: None,
                 readonly: false,
                 disable_io_uring: false,
@@ -2348,7 +2371,9 @@ mod tests {
     #[test]
     fn renders_cloud_hypervisor_disk_backend_flags() {
         let disk = DesiredDisk {
-            path: PathBuf::from("/dev/ublkb0"),
+            path: Some(PathBuf::from("/dev/ublkb0")),
+            volume_ref: None,
+            resolved_path: None,
             image_type: Some(model::DesiredDiskImageType::Raw),
             readonly: true,
             disable_io_uring: true,
@@ -2386,7 +2411,9 @@ mod tests {
             cloud_hypervisor: PathBuf::from("/usr/bin/cloud-hypervisor"),
             firmware: PathBuf::from("/var/lib/iaas/firmware.fd"),
             disks: vec![DesiredDisk {
-                path: PathBuf::from("/dev/ublkb0"),
+                path: Some(PathBuf::from("/dev/ublkb0")),
+                volume_ref: None,
+                resolved_path: None,
                 image_type: None,
                 readonly: false,
                 disable_io_uring: false,
@@ -2417,7 +2444,7 @@ mod tests {
         std::fs::write(&firmware, b"firmware").unwrap();
         std::fs::write(&source, b"template").unwrap();
         let device_id = u32::MAX;
-        let desired = DesiredState {
+        let mut desired = DesiredState {
             schema_version: CURRENT_DESIRED_SCHEMA_VERSION,
             node: DesiredNode::default(),
             volumes: vec![DesiredVolume {
@@ -2444,7 +2471,9 @@ mod tests {
                     cloud_hypervisor: vmm,
                     firmware,
                     disks: vec![DesiredDisk {
-                        path: PathBuf::from(format!("/dev/ublkb{device_id}")),
+                        path: None,
+                        volume_ref: Some("future-root".parse().unwrap()),
+                        resolved_path: None,
                         image_type: None,
                         readonly: false,
                         disable_io_uring: false,
@@ -2458,7 +2487,17 @@ mod tests {
             }],
         };
 
+        desired.normalize();
+        assert_eq!(
+            desired.vms[0].launch.as_ref().unwrap().disks[0].effective_path(),
+            Some(std::path::Path::new(&format!("/dev/ublkb{device_id}")))
+        );
         validate_all_launch_prerequisites(&desired).unwrap();
+
+        desired.vms[0].launch.as_mut().unwrap().disks[0].volume_ref =
+            Some("missing-volume".parse().unwrap());
+        desired.normalize();
+        assert!(validate_desired_state(&desired).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

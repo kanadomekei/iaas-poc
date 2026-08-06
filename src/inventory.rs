@@ -71,7 +71,7 @@ fn read(path: &Path) -> Result<Option<NodeInventory>> {
     };
     let mut inventory: NodeInventory = serde_json::from_slice(&bytes)
         .with_context(|| format!("parse node inventory {}", path.display()))?;
-    inventory.desired.normalize_legacy_schema();
+    inventory.desired.normalize();
     Ok(Some(inventory))
 }
 
