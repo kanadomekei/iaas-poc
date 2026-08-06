@@ -4,7 +4,7 @@ k8s ノード用 VM を供給する「薄い IaaS」を自作できるかの検�
 このリポジトリは **ネットワーク分離を eBPF だけで書けるか** の部分を実際に作って確かめるもの。
 
 現行実装の状態境界、reconcile順序、障害復旧、テスト階層は
-[ARCHITECTURE.md](ARCHITECTURE.md)にまとめている。長期構想と選定理由は[DESIGN.md](DESIGN.md)を参照。
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)にまとめている。長期構想と選定理由は[docs/DESIGN.md](docs/DESIGN.md)を参照。
 
 ```
 iaas-poc/
