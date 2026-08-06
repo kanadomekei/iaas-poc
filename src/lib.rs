@@ -34,12 +34,17 @@ mod reconcile_lock;
 mod remote_endpoint;
 mod runtime_journal;
 mod systemd_unit;
+mod vm_ownership;
 mod volume;
 
 use command::{
     checked as run_checked, collect_systemd_unit, stdout as command_stdout, systemd_properties,
 };
 use model::*;
+use vm_ownership::{
+    api_socket as vm_api_socket, path as vm_ownership_path, read as read_vm_ownership,
+    remove as remove_vm_ownership, write as write_vm_ownership, Metadata as VmOwnershipMetadata,
+};
 
 use anyhow::{anyhow, Context, Result};
 use aya::maps::lpm_trie::Key as LpmKey;
@@ -48,8 +53,6 @@ use aya::programs::tc::{NlOptions, TcAttachOptions};
 use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::{EbpfLoader, Pod};
 
-const VM_OWNERSHIP_SCHEMA_VERSION: u32 = 1;
-const VM_OWNERSHIP_MANAGER: &str = "vmswitch";
 // NOTE: include_bytes! はアライメント 1 の static を作るため、object クレートの
 // ELF パースが "error parsing ELF data" で失敗する。aya の aligned 版を使うこと。
 const BPF_OBJ: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/vmswitch.bpf.o"));
@@ -170,183 +173,6 @@ fn process_args(pid: u32) -> Result<Vec<String>> {
         .filter(|arg| !arg.is_empty())
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
         .collect())
-}
-
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
-struct VmOwnershipMetadata {
-    schema_version: u32,
-    managed_by: String,
-    vm_id: String,
-    unit: String,
-    tap: String,
-    tap_ifindex: u32,
-    dataplane_vm_id: u32,
-    tenant_id: u32,
-    ipv4: Ipv4Addr,
-    mac: String,
-    api_socket: PathBuf,
-}
-
-impl VmOwnershipMetadata {
-    fn new(vm: &DesiredVm, tap_ifindex: u32) -> Self {
-        Self {
-            schema_version: VM_OWNERSHIP_SCHEMA_VERSION,
-            managed_by: VM_OWNERSHIP_MANAGER.to_owned(),
-            vm_id: vm.vm_id.to_string(),
-            unit: vm_unit(vm),
-            tap: vm.tap.clone(),
-            tap_ifindex,
-            dataplane_vm_id: vm.dataplane_vm_id,
-            tenant_id: vm.tenant_id,
-            ipv4: vm.ipv4,
-            mac: vm.mac.clone(),
-            api_socket: vm_api_socket(vm),
-        }
-    }
-
-    fn validate_for(&self, vm: &DesiredVm) -> Result<()> {
-        if self.schema_version != VM_OWNERSHIP_SCHEMA_VERSION {
-            return Err(anyhow!(
-                "unsupported VM ownership schema_version {}",
-                self.schema_version
-            ));
-        }
-        if self.managed_by != VM_OWNERSHIP_MANAGER {
-            return Err(anyhow!(
-                "VM ownership metadata is not managed by {VM_OWNERSHIP_MANAGER}"
-            ));
-        }
-        if self.vm_id != vm.vm_id.as_str()
-            || self.unit != vm_unit(vm)
-            || self.tap != vm.tap
-            || self.dataplane_vm_id != vm.dataplane_vm_id
-            || self.tenant_id != vm.tenant_id
-            || self.ipv4 != vm.ipv4
-            || parse_mac(&self.mac)? != parse_mac(&vm.mac)?
-            || self.api_socket != vm_api_socket(vm)
-        {
-            return Err(anyhow!(
-                "VM ownership metadata does not match desired identity for {}",
-                vm.vm_id
-            ));
-        }
-        Ok(())
-    }
-}
-
-fn vm_unit(vm: &DesiredVm) -> String {
-    node_runtime::vm_unit(&vm.vm_id)
-}
-
-fn vm_api_socket(vm: &DesiredVm) -> PathBuf {
-    node_runtime::vm_api_socket(&vm.vm_id)
-}
-
-fn vm_ownership_path(vm: &DesiredVm) -> PathBuf {
-    node_runtime::vm_ownership(&vm.vm_id)
-}
-
-fn read_vm_ownership(vm: &DesiredVm) -> Result<Option<VmOwnershipMetadata>> {
-    let path = vm_ownership_path(vm);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("read VM ownership metadata {}", path.display()))
-        }
-    };
-    let metadata: VmOwnershipMetadata = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parse VM ownership metadata {}", path.display()))?;
-    metadata
-        .validate_for(vm)
-        .with_context(|| format!("validate VM ownership metadata {}", path.display()))?;
-    Ok(Some(metadata))
-}
-
-fn write_vm_ownership(vm: &DesiredVm, tap_ifindex: u32) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let path = vm_ownership_path(vm);
-    if std::fs::symlink_metadata(&path).is_ok() {
-        return Err(anyhow!(
-            "refusing to replace existing VM ownership metadata: {}",
-            path.display()
-        ));
-    }
-    let parent = path.parent().expect("VM ownership path has a parent");
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("create VM runtime directory {}", parent.display()))?;
-    let metadata = VmOwnershipMetadata::new(vm, tap_ifindex);
-    let mut temporary = None;
-    for attempt in 0..100u32 {
-        let candidate = parent.join(format!(
-            ".{}.owner.{}.{}",
-            vm.vm_id,
-            std::process::id(),
-            attempt
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&candidate)
-        {
-            Ok(mut file) => {
-                let write_result = (|| -> Result<()> {
-                    serde_json::to_writer_pretty(&mut file, &metadata)?;
-                    file.write_all(b"\n")?;
-                    file.sync_all()?;
-                    Ok(())
-                })();
-                if let Err(error) = write_result {
-                    drop(file);
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(error).context("write temporary VM ownership metadata");
-                }
-                temporary = Some(candidate);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("create temporary VM ownership metadata"),
-        }
-    }
-    let temporary = temporary.ok_or_else(|| anyhow!("could not reserve VM ownership metadata"))?;
-    let mut published = false;
-    let result = (|| -> Result<()> {
-        std::fs::hard_link(&temporary, &path)
-            .with_context(|| format!("publish VM ownership metadata {}", path.display()))?;
-        published = true;
-        std::fs::File::open(parent)?.sync_all()?;
-        std::fs::remove_file(&temporary)?;
-        std::fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-        if published {
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
-        }
-    }
-    result
-}
-
-fn remove_vm_ownership(vm: &DesiredVm) -> Result<()> {
-    let path = vm_ownership_path(vm);
-    match std::fs::remove_file(&path) {
-        Ok(()) => {
-            std::fs::File::open(path.parent().expect("VM ownership path has a parent"))?
-                .sync_all()?;
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => {
-            Err(error).with_context(|| format!("remove VM ownership metadata {}", path.display()))
-        }
-    }
 }
 
 fn ping_cloud_hypervisor(socket_path: &str) -> bool {
@@ -2698,7 +2524,7 @@ mod tests {
         desired.vms[0].state = DesiredVmState::Absent;
         let mut observed = observed_fixture(7).remove(0);
         observed.vm_id = desired.vms[0].vm_id.to_string();
-        observed.unit = vm_unit(&desired.vms[0]);
+        observed.unit = vm_ownership::unit(&desired.vms[0]);
         observed.description = format!("IaaS VM {}", desired.vms[0].vm_id);
         observed.api_socket = Some(vm_api_socket(&desired.vms[0]).display().to_string());
         observed.taps[0].name = desired.vms[0].tap.clone();

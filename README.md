@@ -15,6 +15,7 @@ iaas-poc/
 ├── src/command.rs         # 外部command・systemd共通処理
 ├── src/model.rs           # desired/observed/reconcileのデータ型
 ├── src/node_runtime.rs    # runtime directory・BPF pin・VM unitの信頼済み配置
+├── src/vm_ownership.rs    # VM所有checkpointの形式・atomic公開・検証
 ├── src/volume.rs          # ublk volumeの型・観測・provision・復旧
 ├── build.rs               # BPF の自動ビルド (clang -target bpf → llvm-strip -g)
 ├── scripts/start-cloud-hypervisor.sh # systemd transient serviceでVM起動
