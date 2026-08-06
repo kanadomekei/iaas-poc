@@ -300,6 +300,8 @@ reconcileのJSON reportは互換用の`changes`・`volume_changes`に加えて�
 各nodeはVMまたはvolumeをsubjectとする安定したID、resource種別、`depends_on`、`satisfied`・`pending`・
 `applied`・`blocked`のstateを持つ。volume backing→volume runtime、managed disk→VM runtime、VM runtime→
 TC・BPF登録・egress policyという順序を明示し、欠落参照・重複ID・cycleを内部検証する。
+volumeを作成・復旧した周期では、そのvolumeを`volume_ref`で参照するVMだけを次回観測まで`pending`にする。
+無関係なVMの起動・drift修復は同じ周期内で継続し、1つのstorage変更がノード全体のreconcileを止めない。
 
 常駐agentは`/var/lib/iaas-poc/node-inventory.json`へ、`/etc/machine-id`から得たnode identity、
 schema、世代番号、利用するdesired path、検証済みの完全な期待状態をatomicにcheckpointする。
