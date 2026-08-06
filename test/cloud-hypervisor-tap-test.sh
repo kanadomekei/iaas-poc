@@ -22,6 +22,7 @@ API_SOCKET="$API_DIR/vm001.sock"
 VM_STATE_DIR=""
 
 BRIDGE=br-iaas
+MANAGED_BRIDGE=br-managed
 TAP=tap-vm001
 HOST_IP=172.30.0.1
 VM_IP=172.30.0.11
@@ -57,6 +58,7 @@ cleanup() {
   ip link del "$TAP" 2>/dev/null || true
   ip link del "$TAP2" 2>/dev/null || true
   ip link del "$BRIDGE" 2>/dev/null || true
+  ip link del "$MANAGED_BRIDGE" 2>/dev/null || true
   rm -rf /sys/fs/bpf/vmswitch 2>/dev/null || true
   if [[ "$RUN_DIR" == "$WORK_DIR"/run.* ]]; then
     rm -rf "$RUN_DIR"
@@ -214,6 +216,13 @@ DESIRED_SOURCE="$RUN_DIR/desired-source.json"
 DESIRED_STATE="/var/lib/iaas-poc/desired.json"
 cat >"$DESIRED_SOURCE" <<EOF
 {
+  "networks": [
+    {
+      "network_id": "managed-test",
+      "bridge": "$MANAGED_BRIDGE",
+      "mtu": 1500
+    }
+  ],
   "vms": [
     {
       "vm_id": "vm001",
@@ -324,6 +333,12 @@ else
   ls -la /run/iaas 2>/dev/null || true
   journalctl -u "$AGENT_UNIT" --no-pager -n 100 || true
   exit 1
+fi
+if [ -d "/sys/class/net/$MANAGED_BRIDGE/bridge" ] \
+  && [ -f "/run/iaas/network-managed-test.vmswitch-owner.json" ]; then
+  ok "agentが宣言されたbridgeと所有checkpointを作成した"
+else
+  ng "agentが宣言されたbridgeを作成していない"
 fi
 
 CH_PID=$(systemctl show --property=MainPID --value "$CH_UNIT")
@@ -723,6 +738,27 @@ else
   ng "稼働vm002のabsent lifecycleが収束しない"
   echo "$VM2_STOP_REPORT"
   echo "$VM2_ABSENT_CLEAN"
+fi
+
+info "T7: 宣言networkのabsent lifecycle"
+jq '(.networks[] | select(.network_id == "managed-test") | .state) = "absent"' \
+  "$VM2_ABSENT" >"$RUN_DIR/network-absent.json"
+"$BIN" write-desired \
+  --from "$RUN_DIR/network-absent.json" \
+  --out "$DESIRED_STATE" >/dev/null
+NETWORK_DELETE_REPORT=$(
+  "$BIN" reconcile --desired "$RUN_DIR/network-absent.json" --apply --json
+)
+if jq -e \
+  'any(.network_changes[]?;
+     .network_id == "managed-test" and .resource == "network_bridge" and .applied)' \
+  <<<"$NETWORK_DELETE_REPORT" >/dev/null \
+  && [ ! -e "/sys/class/net/$MANAGED_BRIDGE" ] \
+  && [ ! -e "/run/iaas/network-managed-test.vmswitch-owner.json" ]; then
+  ok "所有bridgeをnetwork state=absentで削除した"
+else
+  ng "宣言networkのabsent lifecycleが収束しない"
+  echo "$NETWORK_DELETE_REPORT"
 fi
 
 info "最終統計"

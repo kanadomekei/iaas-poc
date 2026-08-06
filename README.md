@@ -243,7 +243,17 @@ guestへI/O errorが返る組み合わせを確認している。io_uringは再�
 拒否する。それぞれCloud Hypervisorの`image_type=raw`、
 `_disable_io_uring=on`、`_disable_aio=on`へ変換され、通常ファイルのdiskでは既定の`false`を使う。
 
-既存のfirmware・disk・bridgeからmissing VMを起動する場合は、そのVMに`launch`を明示する:
+bridgeはtop-level `networks`で宣言できる。missing bridgeはAgentが作成して所有権checkpointを残し、
+所有bridgeだけをMTU修復・`state: "absent"`で削除する。既存の外部bridgeは状態が一致すれば利用できるが、
+所有権なしでは変更・削除しない。
+
+```json
+"networks": [
+  { "network_id": "tenant-a", "bridge": "br-tenant-a", "mtu": 1500 }
+]
+```
+
+既存のfirmware・disk・networkからmissing VMを起動する場合は、そのVMに`launch`を明示する:
 
 ```json
 {
@@ -262,12 +272,16 @@ guestへI/O errorが返る組み合わせを確認している。io_uringは再�
       { "path": "/var/lib/iaas-poc/vm002.raw" },
       { "path": "/var/lib/iaas-poc/vm002-seed.img", "readonly": true }
     ],
-    "bridge": "br-iaas",
+    "network_ref": "tenant-a",
     "cpus": 2,
     "memory_mib": 1024
   }
 }
 ```
+
+外部管理bridgeとの互換入力では`network_ref`の代わりに`bridge`を指定できる。両方指定、未指定、
+存在しないnetwork、`state: "absent"`のnetwork参照は拒否する。networkを作成した周期は参照VMだけを
+次回観測まで待機させ、無関係なVM reconcileは継続する。
 
 VMもvolumeと同様に、停止・ネットワーク資源の削除にはエントリを消すのではなく
 `state: "absent"`を明示する。Agentが起動したVMには`/run/iaas/<vm_id>.vmswitch-owner.json`を作成し、

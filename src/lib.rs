@@ -25,6 +25,7 @@ mod command;
 mod identity;
 mod inventory;
 mod model;
+mod network;
 mod reconcile_lock;
 mod systemd_unit;
 mod volume;
@@ -631,6 +632,32 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
     }) {
         return Err(anyhow!("invalid desired node_id"));
     }
+    let mut network_ids = std::collections::HashSet::new();
+    let mut network_bridges = std::collections::HashSet::new();
+    for network in &desired.networks {
+        network.validate()?;
+        if !network_ids.insert(&network.network_id) {
+            return Err(anyhow!(
+                "duplicate desired network_id: {}",
+                network.network_id
+            ));
+        }
+        if !network_bridges.insert(&network.bridge) {
+            return Err(anyhow!("duplicate desired bridge: {}", network.bridge));
+        }
+    }
+    let absent_network_ids = desired
+        .networks
+        .iter()
+        .filter(|network| !network.is_present())
+        .map(|network| &network.network_id)
+        .collect::<std::collections::HashSet<_>>();
+    let absent_network_bridges = desired
+        .networks
+        .iter()
+        .filter(|network| !network.is_present())
+        .map(|network| network.bridge.as_str())
+        .collect::<std::collections::HashSet<_>>();
     let mut volume_ids = std::collections::HashSet::new();
     let mut volume_device_ids = std::collections::HashSet::new();
     for volume in &desired.volumes {
@@ -685,11 +712,44 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
                 .with_context(|| format!("invalid egress_allow for {}", vm.vm_id))?;
         }
         if let Some(launch) = &vm.launch {
-            if !valid_tap_name(&launch.bridge) {
+            if launch.bridge.is_some() == launch.network_ref.is_some() {
                 return Err(anyhow!(
-                    "invalid launch bridge for {}: {}",
+                    "launch for {} must specify exactly one of bridge or network_ref",
+                    vm.vm_id
+                ));
+            }
+            let bridge = launch.bridge_name().ok_or_else(|| {
+                anyhow!(
+                    "launch for {} references unknown network {}",
                     vm.vm_id,
-                    launch.bridge
+                    launch
+                        .network_ref
+                        .as_ref()
+                        .map_or("<missing>", |network_id| network_id.as_str())
+                )
+            })?;
+            if !valid_tap_name(bridge) {
+                return Err(anyhow!("invalid launch bridge for {}: {bridge}", vm.vm_id));
+            }
+            if launch
+                .network_ref
+                .as_ref()
+                .is_some_and(|network_id| absent_network_ids.contains(network_id))
+            {
+                return Err(anyhow!(
+                    "VM {} launch references a network whose desired state is absent",
+                    vm.vm_id
+                ));
+            }
+            if vm.is_present()
+                && launch
+                    .bridge
+                    .as_deref()
+                    .is_some_and(|bridge| absent_network_bridges.contains(bridge))
+            {
+                return Err(anyhow!(
+                    "VM {} launch bridge belongs to a network whose desired state is absent",
+                    vm.vm_id
                 ));
             }
             if launch.cpus == 0 {
@@ -755,26 +815,33 @@ fn validate_launch_path(vm_id: &str, kind: &str, path: &std::path::Path) -> Resu
 }
 
 fn validate_launch_prerequisites(vm: &DesiredVm) -> Result<()> {
-    validate_launch_prerequisites_allowing(vm, &std::collections::HashSet::new())
+    validate_launch_prerequisites_allowing(
+        vm,
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+    )
 }
 
 fn validate_launch_prerequisites_allowing(
     vm: &DesiredVm,
     allowed_missing_disks: &std::collections::HashSet<PathBuf>,
+    allowed_missing_bridges: &std::collections::HashSet<String>,
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let Some(launch) = &vm.launch else {
         return Ok(());
     };
-    if !PathBuf::from("/sys/class/net")
-        .join(&launch.bridge)
-        .exists()
+    let bridge = launch
+        .bridge_name()
+        .ok_or_else(|| anyhow!("launch bridge for {} is unresolved", vm.vm_id))?;
+    if !PathBuf::from("/sys/class/net").join(bridge).exists()
+        && !allowed_missing_bridges.contains(bridge)
     {
         return Err(anyhow!(
             "launch bridge for {} does not exist: {}",
             vm.vm_id,
-            launch.bridge
+            bridge
         ));
     }
     let vmm = std::fs::metadata(&launch.cloud_hypervisor).with_context(|| {
@@ -844,8 +911,18 @@ fn validate_all_launch_prerequisites(desired: &DesiredState) -> Result<()> {
         .filter(|volume| volume.is_present())
         .map(volume::device_path)
         .collect();
+    let allowed_missing_bridges = desired
+        .networks
+        .iter()
+        .filter(|network| network.is_present())
+        .map(|network| network.bridge.clone())
+        .collect();
     for vm in desired.vms.iter().filter(|vm| vm.is_present()) {
-        validate_launch_prerequisites_allowing(vm, &allowed_missing_disks)?;
+        validate_launch_prerequisites_allowing(
+            vm,
+            &allowed_missing_disks,
+            &allowed_missing_bridges,
+        )?;
     }
     Ok(())
 }
@@ -991,9 +1068,12 @@ fn launch_vm(vm: &DesiredVm) -> Result<()> {
     let mut registered_ifindex = None;
     let mut ownership_written = false;
     let result = (|| -> Result<()> {
+        let bridge = launch
+            .bridge_name()
+            .ok_or_else(|| anyhow!("launch bridge for {} is unresolved", vm.vm_id))?;
         let mut master = Command::new("ip");
-        master.args(["link", "set", &vm.tap, "master", &launch.bridge]);
-        run_checked(master, &format!("add TAP {} to {}", vm.tap, launch.bridge))?;
+        master.args(["link", "set", &vm.tap, "master", bridge]);
+        run_checked(master, &format!("add TAP {} to {bridge}", vm.tap))?;
         let mut up = Command::new("ip");
         up.args(["link", "set", &vm.tap, "up"]);
         run_checked(up, &format!("set TAP {} up", vm.tap))?;
@@ -1558,10 +1638,11 @@ fn reconcile_with_deferred_vms(
         converged,
         changes,
         volume_changes: Vec::new(),
+        network_changes: Vec::new(),
         actions: Vec::new(),
         blockers,
     };
-    report.actions = build_action_graph(desired, &report.changes, &[], apply);
+    report.actions = build_action_graph(desired, &report.changes, &[], &[], apply);
     report
 }
 
@@ -1569,6 +1650,7 @@ fn build_action_graph(
     desired: &DesiredState,
     vm_changes: &[ReconcileChange],
     volume_changes: &[volume::ReconcileChange],
+    network_changes: &[network::ReconcileChange],
     apply: bool,
 ) -> Vec<action::ActionNode> {
     use action::{ActionId, ActionNode, ActionState, ActionSubject, ResourceKind};
@@ -1602,6 +1684,15 @@ fn build_action_graph(
                 change_state(change.applied),
             )
         }))
+        .chain(network_changes.iter().map(|change| {
+            (
+                ActionId {
+                    subject: ActionSubject::Network(change.network_id.clone()),
+                    resource: change.resource,
+                },
+                change_state(change.applied),
+            )
+        }))
         .collect::<std::collections::HashMap<_, _>>();
 
     let mut ids = Vec::new();
@@ -1612,6 +1703,12 @@ fn build_action_graph(
                 resource,
             });
         }
+    }
+    for network in &desired.networks {
+        ids.push(ActionId {
+            subject: ActionSubject::Network(network.network_id.clone()),
+            resource: ResourceKind::NetworkBridge,
+        });
     }
     for vm in &desired.vms {
         ids.push(ActionId {
@@ -1649,19 +1746,29 @@ fn build_action_graph(
                 subject: ActionSubject::Volume(volume_id.clone()),
                 resource: ResourceKind::VolumeBacking,
             }],
-            (ActionSubject::Vm(vm_id), ResourceKind::VmRuntime) => desired
-                .vms
-                .iter()
-                .find(|vm| &vm.vm_id == vm_id)
-                .into_iter()
-                .flat_map(|vm| vm.launch.iter())
-                .flat_map(|launch| &launch.disks)
-                .filter_map(|disk| disk.volume_ref.clone())
-                .map(|volume_id| ActionId {
-                    subject: ActionSubject::Volume(volume_id),
-                    resource: ResourceKind::VolumeRuntime,
-                })
-                .collect(),
+            (ActionSubject::Vm(vm_id), ResourceKind::VmRuntime) => {
+                let mut dependencies = Vec::new();
+                if let Some(launch) = desired
+                    .vms
+                    .iter()
+                    .find(|vm| &vm.vm_id == vm_id)
+                    .and_then(|vm| vm.launch.as_ref())
+                {
+                    dependencies.extend(launch.disks.iter().filter_map(|disk| {
+                        disk.volume_ref.clone().map(|volume_id| ActionId {
+                            subject: ActionSubject::Volume(volume_id),
+                            resource: ResourceKind::VolumeRuntime,
+                        })
+                    }));
+                    if let Some(network_id) = launch.network_ref.clone() {
+                        dependencies.push(ActionId {
+                            subject: ActionSubject::Network(network_id),
+                            resource: ResourceKind::NetworkBridge,
+                        });
+                    }
+                }
+                dependencies
+            }
             (ActionSubject::Vm(vm_id), ResourceKind::VmNetwork) => vec![ActionId {
                 subject: ActionSubject::Vm(vm_id.clone()),
                 resource: ResourceKind::VmRuntime,
@@ -1744,6 +1851,34 @@ fn dependent_vm_ids<'a>(
         .collect()
 }
 
+fn network_dependent_vm_ids<'a>(
+    desired: &'a DesiredState,
+    changed_network_ids: &std::collections::HashSet<crate::identity::NetworkId>,
+) -> std::collections::HashSet<&'a str> {
+    let changed_bridges = desired
+        .networks
+        .iter()
+        .filter(|network| changed_network_ids.contains(&network.network_id))
+        .map(|network| network.bridge.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    desired
+        .vms
+        .iter()
+        .filter(|vm| {
+            vm.launch.as_ref().is_some_and(|launch| {
+                launch
+                    .network_ref
+                    .as_ref()
+                    .is_some_and(|network_id| changed_network_ids.contains(network_id))
+                    || launch
+                        .bridge_name()
+                        .is_some_and(|bridge| changed_bridges.contains(bridge))
+            })
+        })
+        .map(|vm| vm.vm_id.as_str())
+        .collect()
+}
+
 fn reconcile_from_path(
     desired_path: &std::path::Path,
     inventory_path: Option<&std::path::Path>,
@@ -1766,6 +1901,7 @@ fn reconcile_from_path(
             inventory::validate_existing(inventory_path, desired_path)?;
         }
     }
+    let network_report = network::reconcile(&desired.networks, apply);
     let volume_report = volume::reconcile(&desired.volumes, apply);
 
     // A VM that references a volume changed in this cycle must wait for a new
@@ -1776,7 +1912,14 @@ fn reconcile_from_path(
         .filter(|change| apply && change.applied)
         .map(|change| change.volume_id.clone())
         .collect::<std::collections::HashSet<_>>();
-    let deferred_vm_ids = dependent_vm_ids(&desired, &changed_volume_ids);
+    let changed_network_ids = network_report
+        .changes
+        .iter()
+        .filter(|change| apply && change.applied)
+        .map(|change| change.network_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let mut deferred_vm_ids = dependent_vm_ids(&desired, &changed_volume_ids);
+    deferred_vm_ids.extend(network_dependent_vm_ids(&desired, &changed_network_ids));
 
     let observed = observe_vms()?;
     let observed_sg = if desired.vms.is_empty() {
@@ -1796,9 +1939,20 @@ fn reconcile_from_path(
     let mut report =
         reconcile_with_deferred_vms(&desired, &observed, &observed_sg, apply, &deferred_vm_ids);
     report.volume_changes = volume_report.changes;
-    report.actions = build_action_graph(&desired, &report.changes, &report.volume_changes, apply);
+    report.network_changes = network_report.changes;
+    report.actions = build_action_graph(
+        &desired,
+        &report.changes,
+        &report.volume_changes,
+        &report.network_changes,
+        apply,
+    );
     report.blockers.extend(volume_report.blockers);
-    report.converged = report.converged && volume_report.converged && report.blockers.is_empty();
+    report.blockers.extend(network_report.blockers);
+    report.converged = report.converged
+        && volume_report.converged
+        && network_report.converged
+        && report.blockers.is_empty();
     if apply && report.blockers.is_empty() {
         if let Some(inventory_path) = inventory_path {
             inventory::checkpoint(inventory_path, desired_path, &desired)?;
@@ -1832,6 +1986,13 @@ fn cmd_reconcile(
             println!(
                 "  {action}: volume {} {} on {} ({})",
                 change.volume_id, change.resource, change.device, change.reason
+            );
+        }
+        for change in &report.network_changes {
+            let action = if change.applied { "applied" } else { "planned" };
+            println!(
+                "  {action}: network {} {} on {} ({})",
+                change.network_id, change.resource, change.bridge, change.reason
             );
         }
         for blocker in &report.blockers {
@@ -2216,6 +2377,7 @@ mod tests {
         DesiredState {
             schema_version: CURRENT_DESIRED_SCHEMA_VERSION,
             node: DesiredNode::default(),
+            networks: Vec::new(),
             volumes: Vec::new(),
             vms: vec![DesiredVm {
                 vm_id: "vm001".parse().unwrap(),
@@ -2415,7 +2577,9 @@ mod tests {
                 disable_io_uring: false,
                 disable_aio: false,
             }],
-            bridge: "br-iaas".to_owned(),
+            bridge: Some("br-iaas".to_owned()),
+            network_ref: None,
+            resolved_bridge: None,
             cpus: 2,
             memory_mib: 1024,
         });
@@ -2618,7 +2782,9 @@ mod tests {
                 disable_io_uring: false,
                 disable_aio: false,
             }],
-            bridge: "br-iaas".to_owned(),
+            bridge: Some("br-iaas".to_owned()),
+            network_ref: None,
+            resolved_bridge: None,
             cpus: 1,
             memory_mib: 512,
         });
@@ -2646,6 +2812,7 @@ mod tests {
         let mut desired = DesiredState {
             schema_version: CURRENT_DESIRED_SCHEMA_VERSION,
             node: DesiredNode::default(),
+            networks: Vec::new(),
             volumes: vec![DesiredVolume {
                 volume_id: "future-root".parse().unwrap(),
                 device_id,
@@ -2678,7 +2845,9 @@ mod tests {
                         disable_io_uring: false,
                         disable_aio: false,
                     }],
-                    bridge: "lo".to_owned(),
+                    bridge: Some("lo".to_owned()),
+                    network_ref: None,
+                    resolved_bridge: None,
                     cpus: 1,
                     memory_mib: 128,
                 }),
@@ -2793,7 +2962,7 @@ mod tests {
                 applied: false,
             },
         ];
-        let graph = build_action_graph(&desired, &changes, &[], true);
+        let graph = build_action_graph(&desired, &changes, &[], &[], true);
         assert!(action::validate_graph(&graph).is_ok());
         let runtime = graph
             .iter()
@@ -2865,7 +3034,9 @@ mod tests {
                 disable_io_uring: false,
                 disable_aio: false,
             }],
-            bridge: "br-test".to_owned(),
+            bridge: Some("br-test".to_owned()),
+            network_ref: None,
+            resolved_bridge: None,
             cpus: 1,
             memory_mib: 128,
         });
@@ -2884,6 +3055,46 @@ mod tests {
             dependent_vm_ids(&desired, &changed),
             std::collections::HashSet::from(["vm001"])
         );
+    }
+
+    #[test]
+    fn resolves_typed_network_reference_to_bridge() {
+        let mut desired = desired_fixture();
+        desired.networks.push(network::DesiredNetwork {
+            network_id: "tenant-a".parse().unwrap(),
+            bridge: "br-tenant-a".to_owned(),
+            mtu: Some(1500),
+            state: network::DesiredNetworkState::Present,
+        });
+        desired.vms[0].launch = Some(DesiredLaunch {
+            cloud_hypervisor: PathBuf::from("/vmm"),
+            firmware: PathBuf::from("/firmware"),
+            disks: vec![DesiredDisk {
+                path: Some(PathBuf::from("/disk")),
+                volume_ref: None,
+                resolved_path: None,
+                image_type: None,
+                readonly: false,
+                disable_io_uring: false,
+                disable_aio: false,
+            }],
+            bridge: None,
+            network_ref: Some("tenant-a".parse().unwrap()),
+            resolved_bridge: None,
+            cpus: 1,
+            memory_mib: 128,
+        });
+        desired.normalize();
+        assert_eq!(
+            desired.vms[0].launch.as_ref().unwrap().bridge_name(),
+            Some("br-tenant-a")
+        );
+        assert!(validate_desired_state(&desired).is_ok());
+
+        desired.vms[0].launch.as_mut().unwrap().network_ref =
+            Some("missing-network".parse().unwrap());
+        desired.normalize();
+        assert!(validate_desired_state(&desired).is_err());
     }
 
     #[test]

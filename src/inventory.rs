@@ -296,6 +296,7 @@ mod tests {
         DesiredState {
             schema_version: CURRENT_DESIRED_SCHEMA_VERSION,
             node: DesiredNode::default(),
+            networks: Vec::new(),
             volumes: Vec::new(),
             vms: Vec::new(),
         }
