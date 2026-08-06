@@ -27,6 +27,7 @@ iaas-poc/
 ├── test/ublk-reconcile-test.sh                 # template provisioning + ublk起動・復旧テスト
 ├── test/ublk-ubuntu-boot-test.sh                # desired ublk root disk + Ubuntu boot統合テスト
 ├── test/ublk-ubuntu-recovery-test.sh            # 稼働中Ubuntuのublk障害復旧テスト
+├── test/ublk-talos-boot-test.sh                 # desired ublk root disk + Talos API統合テスト
 ├── test/ublk-ubuntu-agent-recovery-test.sh      # node agentによるublk自動復旧テスト
 ├── test/Dockerfile.vxlan-e2e
 └── test/Dockerfile.cloud-hypervisor
@@ -98,12 +99,13 @@ sudo ./target/release/vmswitch agent \
 - `nix develop` による再現可能なビルド環境 (clang 18.1.8 / libbpf 1.7.0 / cargo 1.97 / bpftool 7.7.0)
 - eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 5 マップ / 535 命令スロット)
 - BTF の生成確認 (`.maps` DATASEC に pinning 付き 5 マップ、`struct vm_meta` 24 バイト、`struct remote_meta` 8 バイト)
-- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 50 件
+- Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 52 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**
 - Cloud Hypervisor v53.0 + Ubuntu Noble の2台実VM/TAPテスト **28項目すべて通過**
 - raw templateからのatomicなvolume backing作成、desired volumeのmissing起動・QUIESCED復旧と、ublk diskを接続したCloud HypervisorのRunning・データ保持を確認
 - logical sector 512のdesired ublk volumeをroot diskとしてUbuntu Nobleを起動し、cloud-init完了を確認
+- Talos Linux v1.13.3 NoCloudをbuffered ublk root diskから起動し、CIDATAの静的IP・Machine Configurationを使ってTalos API疎通を確認
 - 稼働中Ubuntuのrublk serverを3回連続でSIGKILLし、各回QUIESCEDからreconcileで復旧後にguestのfsync付きroot disk I/O再開を確認（SIGKILLからheartbeat再開まで最大2498ms）
 - 250ms周期のnode agent稼働中にUbuntuのrublk serverを3回連続でSIGKILLし、手動操作なしでdeviceのLIVE復帰とguestのfsync付きI/O再開を確認（最大1505ms）
 - IPv4/ARPアンチスプーフィング、ローカル/リモートのテナント分離、SG、VXLAN往復、MTU 1450、誤VNI、未登録宛先、偽装VTEPをカウンタで確認
@@ -113,7 +115,8 @@ sudo ./target/release/vmswitch agent \
 
 - 物理ホスト2台でのVXLAN end-to-end通信
 - 暗号学的なホスト認証（現在のVTEP照合はunderlay IPを信頼する）
-- 物理NICを含む実ホストbridge、Talosイメージ、RBD状態との照合
+- 物理NICを含む実ホストbridge、RBD状態との照合
+- Talos初回bootloader cleanupで一度発生するublk GPT同期I/Oエラーの原因特定（guest自動再起動後は成功しTalos APIへ到達）
 
 実機で:
 
@@ -126,6 +129,14 @@ sudo -E env "PATH=$PATH" ./test/netns-test.sh
 # /dev/kvm を使い、Cloud Hypervisor + Ubuntu VM + TAP + eBPFを一周させる
 # 初回は公式firmwareとUbuntu cloud imageを ~/.cache/iaas-poc/ 以下へ取得する
 ./test/cloud-hypervisor-tap-container-test.sh
+
+# Talos NoCloudをublk root diskから起動し、Talos APIへの到達を確認する
+# 初回はImage Factoryから約200MiBの圧縮イメージを取得する
+nix develop -c sh -c '
+  sudo env PATH="$PATH" BIN="$PWD/target/release/vmswitch" \
+    RUBLK=/home/kanadome/.cargo/bin/rublk \
+    ./test/ublk-talos-boot-test.sh
+'
 ```
 
 本番ホストではVMプロセスをノードエージェントの子にせず、systemdへ所有させる:

@@ -925,6 +925,19 @@ fn observe_sg_policies() -> Result<ObservedSgPolicies> {
     Ok(policies)
 }
 
+fn should_observe_sg_policies(observed_vm_count: usize, sg_map_exists: bool) -> bool {
+    observed_vm_count > 0 || sg_map_exists
+}
+
+fn pinned_map_exists(name: &str) -> Result<bool> {
+    let path = PathBuf::from(PIN_PATH).join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("stat pinned map {}", path.display())),
+    }
+}
+
 fn desired_sg_rules(vm: &DesiredVm) -> Result<std::collections::BTreeSet<SgRule>> {
     vm.egress_allow
         .iter()
@@ -1546,7 +1559,16 @@ fn reconcile_from_path(desired_path: &std::path::Path, apply: bool) -> Result<Re
     let observed_sg = if desired.vms.is_empty() {
         ObservedSgPolicies::new()
     } else {
-        observe_sg_policies()?
+        let sg_map_exists = pinned_map_exists("sg_allow")?;
+        if should_observe_sg_policies(observed.len(), sg_map_exists) {
+            observe_sg_policies()?
+        } else {
+            // An empty node has no pinned maps until launch_vm attaches the
+            // datapath to its first TAP.  Treat that initial state as an empty
+            // policy set, while still failing closed when a VM or stale map
+            // already exists.
+            ObservedSgPolicies::new()
+        }
     };
     let mut report = reconcile(&desired, &observed, &observed_sg, apply);
     report.volume_changes = volume_report.changes;
@@ -2077,6 +2099,17 @@ mod tests {
         assert!(report.converged);
         assert!(report.changes.is_empty());
         assert!(report.blockers.is_empty());
+    }
+
+    #[test]
+    fn empty_node_does_not_require_sg_map_before_first_vm_launch() {
+        assert!(!should_observe_sg_policies(0, false));
+    }
+
+    #[test]
+    fn existing_vm_or_sg_map_requires_fail_closed_observation() {
+        assert!(should_observe_sg_policies(1, false));
+        assert!(should_observe_sg_policies(0, true));
     }
 
     #[test]
