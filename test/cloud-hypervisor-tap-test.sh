@@ -293,10 +293,10 @@ done
   exit 1
 }
 
-LAUNCH_JOURNAL=$(journalctl -u "$AGENT_UNIT" --no-pager -o cat)
-if systemctl is-active --quiet "$CH_UNIT" \
-  && systemctl is-active --quiet "$CH_UNIT2" \
-  && jq -Rse \
+launch_reported=false
+for _ in $(seq 1 50); do
+  LAUNCH_JOURNAL=$(journalctl -u "$AGENT_UNIT" --no-pager -o cat)
+  if jq -Rse \
     '[splits("\\n") | fromjson?]
      | any(.[];
          .report != null
@@ -305,6 +305,14 @@ if systemctl is-active --quiet "$CH_UNIT" \
            and .resource == "vm_runtime"
            and .applied))' \
     <<<"$LAUNCH_JOURNAL" >/dev/null; then
+    launch_reported=true
+    break
+  fi
+  sleep 0.1
+done
+if systemctl is-active --quiet "$CH_UNIT" \
+  && systemctl is-active --quiet "$CH_UNIT2" \
+  && [ "$launch_reported" = true ]; then
   ok "agentがmissing vm002のTAP・eBPF・systemd serviceを作成した"
 else
   ng "agentがmissing vm002を起動できていない"
@@ -433,17 +441,14 @@ jq \
   --from "$RUN_DIR/desired-sg-deny.json" \
   --out "$DESIRED_STATE" >/dev/null
 sg_replaced=false
+sg_reported=false
 for _ in $(seq 1 50); do
   after=$(counter drop_sg)
   if [ "$after" -gt "$before" ]; then
     sg_replaced=true
-    break
   fi
-  sleep 0.1
-done
-AGENT_JOURNAL=$(journalctl -u "$AGENT_UNIT" --no-pager -o cat)
-if [ "$sg_replaced" = true ] \
-  && jq -Rse \
+  AGENT_JOURNAL=$(journalctl -u "$AGENT_UNIT" --no-pager -o cat)
+  if jq -Rse \
     '[splits("\\n") | fromjson?]
      | any(.[];
          .report != null
@@ -454,6 +459,14 @@ if [ "$sg_replaced" = true ] \
            and (.reason | contains("add=[172.30.0.254/32]"))
            and (.reason | contains("remove=[172.30.0.1/32]"))))' \
     <<<"$AGENT_JOURNAL" >/dev/null; then
+    sg_reported=true
+  fi
+  if [ "$sg_replaced" = true ] && [ "$sg_reported" = true ]; then
+    break
+  fi
+  sleep 0.1
+done
+if [ "$sg_replaced" = true ] && [ "$sg_reported" = true ]; then
   ok "desired更新でSG許可を置換し、古い宛先を遮断した"
 else
   ng "常駐agentがSG許可の追加・削除を適用できない"

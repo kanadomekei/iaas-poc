@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::command::{checked, collect_systemd_unit, systemd_properties};
+use crate::command::{checked, collect_systemd_unit, stdout, systemd_properties};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -365,11 +365,8 @@ fn observe(expected: &DesiredVolume) -> ObservedVolume {
         "--property=SubState",
         "--property=MainPID",
     ]);
-    let properties = show
-        .output()
+    let properties = stdout(show, &format!("observe volume unit {unit}"))
         .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|output| systemd_properties(&output))
         .unwrap_or_default();
     let active_state = properties
@@ -386,11 +383,11 @@ fn observe(expected: &DesiredVolume) -> ObservedVolume {
     } else {
         let mut list = Command::new(&expected.rublk);
         list.args(["list", "--number", &expected.device_id.to_string()]);
-        list.output()
-            .ok()
-            .filter(|output| output.status.success())
-            .and_then(|output| String::from_utf8(output.stdout).ok())
-            .map_or(State::Unknown, |output| parse_state(&output))
+        stdout(
+            list,
+            &format!("observe rublk volume {}", expected.volume_id),
+        )
+        .map_or(State::Unknown, |output| parse_state(&output))
     };
     let (device_users, device_user_observation_error) = if device_exists {
         match device_users(Path::new(&device)) {

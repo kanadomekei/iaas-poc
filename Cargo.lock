@@ -586,6 +586,7 @@ dependencies = [
  "aya",
  "clap",
  "env_logger",
+ "libc",
  "log",
  "serde",
  "serde_json",

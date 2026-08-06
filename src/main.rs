@@ -17,10 +17,12 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+mod atomic_file;
 mod cli;
 mod command;
 mod inventory;
 mod model;
+mod reconcile_lock;
 mod volume;
 
 use cli::{Cli, Cmd};
@@ -1566,6 +1568,9 @@ fn reconcile_from_path(
     inventory_path: Option<&std::path::Path>,
     apply: bool,
 ) -> Result<ReconcileReport> {
+    let _reconcile_guard = apply
+        .then(|| reconcile_lock::Guard::acquire(std::path::Path::new(reconcile_lock::DEFAULT_PATH)))
+        .transpose()?;
     let desired = load_desired_state(desired_path)?;
     if apply {
         if let Some(inventory_path) = inventory_path {
@@ -1662,62 +1667,10 @@ fn cmd_reconcile(
 }
 
 fn atomic_write_desired(from: &std::path::Path, out: &std::path::Path) -> Result<()> {
-    use std::io::Write;
-
     let desired = load_desired_state(from)?;
     validate_all_launch_prerequisites(&desired)?;
-    let parent = out
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let file_name = out
-        .file_name()
-        .ok_or_else(|| anyhow!("desired output must have a file name: {}", out.display()))?
-        .to_string_lossy();
     let bytes = serde_json::to_vec_pretty(&desired)?;
-
-    let mut temporary = None;
-    for attempt in 0..100u32 {
-        let candidate = parent.join(format!(
-            ".{file_name}.tmp.{}.{}",
-            std::process::id(),
-            attempt
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                temporary = Some((candidate, file));
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("create temporary desired state"),
-        }
-    }
-    let (temporary_path, mut file) =
-        temporary.ok_or_else(|| anyhow!("could not allocate a temporary desired-state file"))?;
-
-    let result = (|| -> Result<()> {
-        file.write_all(&bytes)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        std::fs::rename(&temporary_path, out).with_context(|| {
-            format!(
-                "atomically replace {} with {}",
-                out.display(),
-                temporary_path.display()
-            )
-        })?;
-        std::fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary_path);
-    }
-    result
+    atomic_file::replace_json(out, &bytes, false)
 }
 
 fn cmd_write_desired(from: &std::path::Path, out: &std::path::Path) -> Result<()> {
