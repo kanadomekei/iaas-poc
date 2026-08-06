@@ -5,6 +5,19 @@ use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
+pub(crate) const CURRENT_DESIRED_SCHEMA_VERSION: u32 = 2;
+
+fn legacy_desired_schema_version() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredNode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) node_id: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct ObservedBpfVm {
     pub(crate) vm_id: u32,
@@ -16,9 +29,21 @@ pub(crate) struct ObservedBpfVm {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesiredState {
+    #[serde(default = "legacy_desired_schema_version")]
+    pub(crate) schema_version: u32,
+    #[serde(default)]
+    pub(crate) node: DesiredNode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) volumes: Vec<DesiredVolume>,
     pub(crate) vms: Vec<DesiredVm>,
+}
+
+impl DesiredState {
+    pub(crate) fn normalize_legacy_schema(&mut self) {
+        if self.schema_version == 1 {
+            self.schema_version = CURRENT_DESIRED_SCHEMA_VERSION;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

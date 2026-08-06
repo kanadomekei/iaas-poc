@@ -620,6 +620,22 @@ fn valid_tap_name(tap: &str) -> bool {
 }
 
 fn validate_desired_state(desired: &DesiredState) -> Result<()> {
+    if desired.schema_version != CURRENT_DESIRED_SCHEMA_VERSION {
+        return Err(anyhow!(
+            "unsupported desired schema_version {}; expected {}",
+            desired.schema_version,
+            CURRENT_DESIRED_SCHEMA_VERSION
+        ));
+    }
+    if desired.node.node_id.as_deref().is_some_and(|node_id| {
+        node_id.is_empty()
+            || node_id.len() > 128
+            || !node_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    }) {
+        return Err(anyhow!("invalid desired node_id"));
+    }
     let mut volume_ids = std::collections::HashSet::new();
     let mut volume_device_ids = std::collections::HashSet::new();
     for volume in &desired.volumes {
@@ -1511,8 +1527,9 @@ fn reconcile(
 fn load_desired_state(desired_path: &std::path::Path) -> Result<DesiredState> {
     let bytes = std::fs::read(desired_path)
         .with_context(|| format!("read desired state {}", desired_path.display()))?;
-    let desired: DesiredState = serde_json::from_slice(&bytes)
+    let mut desired: DesiredState = serde_json::from_slice(&bytes)
         .with_context(|| format!("parse desired state {}", desired_path.display()))?;
+    desired.normalize_legacy_schema();
     validate_desired_state(&desired)?;
     Ok(desired)
 }
@@ -1527,6 +1544,14 @@ fn reconcile_from_path(
         .transpose()?;
     let desired = load_desired_state(desired_path)?;
     if apply {
+        if let Some(expected_node_id) = desired.node.node_id.as_deref() {
+            let local_node_id = inventory::local_node_id()?;
+            if expected_node_id != local_node_id {
+                return Err(anyhow!(
+                    "desired state targets node {expected_node_id}, but local node is {local_node_id}"
+                ));
+            }
+        }
         if let Some(inventory_path) = inventory_path {
             inventory::validate_existing(inventory_path, desired_path)?;
         }
@@ -1986,6 +2011,8 @@ mod tests {
 
     fn desired_fixture() -> DesiredState {
         DesiredState {
+            schema_version: CURRENT_DESIRED_SCHEMA_VERSION,
+            node: DesiredNode::default(),
             volumes: Vec::new(),
             vms: vec![DesiredVm {
                 vm_id: "vm001".to_owned(),
@@ -2397,6 +2424,8 @@ mod tests {
         std::fs::write(&source, b"template").unwrap();
         let device_id = u32::MAX;
         let desired = DesiredState {
+            schema_version: CURRENT_DESIRED_SCHEMA_VERSION,
+            node: DesiredNode::default(),
             volumes: vec![DesiredVolume {
                 volume_id: "future-root".to_owned(),
                 device_id,
@@ -2482,6 +2511,8 @@ mod tests {
         atomic_write_desired(&source, &output).unwrap();
         let written: DesiredState =
             serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+        assert_eq!(written.schema_version, CURRENT_DESIRED_SCHEMA_VERSION);
+        assert_eq!(written.node, DesiredNode::default());
         assert_eq!(written.vms.len(), 1);
         assert!(written.volumes.is_empty());
 
@@ -2498,6 +2529,17 @@ mod tests {
         assert!(atomic_write_desired(&source, &output).is_err());
         assert_eq!(std::fs::read(&output).unwrap(), before);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn desired_state_rejects_unknown_schema_and_invalid_node_identity() {
+        let mut desired = desired_fixture();
+        desired.schema_version = CURRENT_DESIRED_SCHEMA_VERSION + 1;
+        assert!(validate_desired_state(&desired).is_err());
+
+        desired.schema_version = CURRENT_DESIRED_SCHEMA_VERSION;
+        desired.node.node_id = Some("invalid/node".to_owned());
+        assert!(validate_desired_state(&desired).is_err());
     }
 
     #[test]

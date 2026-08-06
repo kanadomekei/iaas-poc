@@ -170,6 +170,10 @@ userspace server障害後の`QUIESCED`なら`rublk recover`を`Type=forking`の�
 
 ```json
 {
+  "schema_version": 2,
+  "node": {
+    "node_id": "worker-01"
+  },
   "volumes": [
     {
       "volume_id": "vm002-root",
@@ -187,6 +191,11 @@ userspace server障害後の`QUIESCED`なら`rublk recover`を`Type=forking`の�
   "vms": []
 }
 ```
+
+`schema_version`を省略した既存ファイルはv1入力として読み取り、検証済みのatomic出力とnode inventoryでは
+v2へ正規化する。未知のversionはfail-closedで拒否する。`node.node_id`を指定したapplyは
+`/etc/machine-id`が一致するノードだけで実行できる。runtime pathやBPF pin rootのようなホストローカル設定は
+ワークロードdesiredへ混在させず、独立したnode configで管理する。
 
 `source_template`と`capacity_bytes`は省略可能。`backing_file`が存在せず`source_template`が指定されている場合、
 reconcileは同じdirectoryの一時ファイルへ`cp --reflink=auto --sparse=always`で作成し、データを
