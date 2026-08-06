@@ -271,6 +271,12 @@ missing unitに対しTAP作成、bridge接続、eBPF attach/VM・SG登録、tran
 更新を再起動なしで取り込める。JSONの破損、観測エラー、blocking driftが発生しても常駐処理は
 終了せず、周期ごとの結果をJSON Linesで出力して次回のreconcileを続ける。
 
+`reconcile --apply`とagentの各reconcile周期は`/run/iaas/reconcile.lock`を排他的に取得する。
+別のapplyが進行中なら二重起動せず、その周期をエラーとして次回へ送る。ホスト操作に使う外部
+コマンドは既定30秒のdeadline、stdout/stderr各1MiBの取得上限、子孫を含むprocess group停止を
+共通executorで適用し、応答しない`systemctl`、`rublk`、`ip`、`tc`でagent全体が永久停止することを
+防ぐ。desiredとnode inventoryのatomic JSON置換も同じ実装を使用する。
+
 常駐agentは`/var/lib/iaas-poc/node-inventory.json`へ、`/etc/machine-id`から得たnode identity、
 schema、世代番号、利用するdesired path、検証済みの完全な期待状態をatomicにcheckpointする。
 期待状態が変わらない周期では書き込まず、変更時だけ世代を進める。既存inventoryが別nodeのもの、

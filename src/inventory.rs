@@ -3,8 +3,6 @@
 use crate::model::DesiredState;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -119,7 +117,7 @@ pub(crate) fn checkpoint(path: &Path, desired_path: &Path, desired: &DesiredStat
             .as_secs(),
         desired: desired.clone(),
     };
-    atomic_write(path, &serde_json::to_vec_pretty(&inventory)?)?;
+    crate::atomic_file::replace_json(path, &serde_json::to_vec_pretty(&inventory)?, true)?;
     Ok(true)
 }
 
@@ -137,55 +135,6 @@ pub(crate) fn validate_existing(path: &Path, desired_path: &Path) -> Result<()> 
             .with_context(|| format!("validate node inventory {}", path.display()))?;
     }
     Ok(())
-}
-
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("node inventory has no parent: {}", path.display()))?;
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("create node inventory directory {}", parent.display()))?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| anyhow!("node inventory has no file name"))?
-        .to_string_lossy();
-
-    let mut temporary = None;
-    for attempt in 0..100u32 {
-        let candidate = parent.join(format!(
-            ".{file_name}.tmp.{}.{}",
-            std::process::id(),
-            attempt
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                temporary = Some((candidate, file));
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("create temporary node inventory"),
-        }
-    }
-    let (temporary_path, mut file) =
-        temporary.ok_or_else(|| anyhow!("could not reserve temporary node inventory"))?;
-    let result = (|| -> Result<()> {
-        file.write_all(bytes)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        std::fs::rename(&temporary_path, path)
-            .with_context(|| format!("publish node inventory {}", path.display()))?;
-        std::fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary_path);
-    }
-    result
 }
 
 #[cfg(test)]
