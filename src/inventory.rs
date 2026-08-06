@@ -50,7 +50,7 @@ impl NodeInventory {
     }
 }
 
-fn node_id() -> Result<String> {
+pub(crate) fn local_node_id() -> Result<String> {
     let node_id = std::fs::read_to_string("/etc/machine-id")
         .context("read node identity from /etc/machine-id")?
         .trim()
@@ -69,9 +69,10 @@ fn read(path: &Path) -> Result<Option<NodeInventory>> {
             return Err(error).with_context(|| format!("read node inventory {}", path.display()))
         }
     };
-    serde_json::from_slice(&bytes)
-        .with_context(|| format!("parse node inventory {}", path.display()))
-        .map(Some)
+    let mut inventory: NodeInventory = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse node inventory {}", path.display()))?;
+    inventory.desired.normalize_legacy_schema();
+    Ok(Some(inventory))
 }
 
 pub(crate) fn checkpoint(path: &Path, desired_path: &Path, desired: &DesiredState) -> Result<bool> {
@@ -91,7 +92,7 @@ pub(crate) fn checkpoint(path: &Path, desired_path: &Path, desired: &DesiredStat
         }
     }
 
-    let node_id = node_id()?;
+    let node_id = local_node_id()?;
     let previous = read(path)?;
     if let Some(previous) = &previous {
         previous
@@ -131,7 +132,7 @@ pub(crate) fn validate_existing(path: &Path, desired_path: &Path) -> Result<()> 
     }
     if let Some(inventory) = read(path)? {
         inventory
-            .validate(&node_id()?, desired_path)
+            .validate(&local_node_id()?, desired_path)
             .with_context(|| format!("validate node inventory {}", path.display()))?;
     }
     Ok(())
@@ -156,6 +157,8 @@ mod tests {
 
     fn empty_desired() -> DesiredState {
         DesiredState {
+            schema_version: crate::model::CURRENT_DESIRED_SCHEMA_VERSION,
+            node: crate::model::DesiredNode::default(),
             volumes: Vec::new(),
             vms: Vec::new(),
         }
