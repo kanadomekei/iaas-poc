@@ -13,6 +13,7 @@ iaas-poc/
 ├── src/app.rs             # CLI commandから制御プレーン処理への配線
 ├── src/cli.rs             # CLI定義とパーステスト
 ├── src/command.rs         # 外部command・systemd共通処理
+├── src/desired_state.rs   # desiredの正規化・参照整合性・起動前提検証
 ├── src/model.rs           # desired/observed/reconcileのデータ型
 ├── src/node_runtime.rs    # runtime directory・BPF pin・VM unitの信頼済み配置
 ├── src/vm_ownership.rs    # VM所有checkpointの形式・atomic公開・検証
