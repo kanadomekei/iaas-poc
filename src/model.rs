@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::action::ResourceKind;
 use crate::identity::{VmId, VolumeId};
 use crate::volume::{DesiredVolume, ReconcileChange as VolumeReconcileChange};
 use serde::{Deserialize, Serialize};
@@ -159,7 +160,7 @@ impl DesiredDiskImageType {
 #[derive(Debug, Serialize)]
 pub(crate) struct ReconcileChange {
     pub(crate) vm_id: String,
-    pub(crate) resource: &'static str,
+    pub(crate) resource: ResourceKind,
     pub(crate) tap: String,
     pub(crate) reason: String,
     pub(crate) applied: bool,

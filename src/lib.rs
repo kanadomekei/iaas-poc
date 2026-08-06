@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+mod action;
 mod app;
 mod atomic_file;
 mod cli;
@@ -1290,7 +1291,7 @@ fn reconcile_absent_vm(
         }
         changes.push(ReconcileChange {
             vm_id: expected.vm_id.to_string(),
-            resource: "vm_runtime",
+            resource: action::ResourceKind::VmRuntime,
             tap: expected.tap.clone(),
             reason: "desired VM state is absent; stop runtime and remove owned network resources"
                 .to_owned(),
@@ -1312,7 +1313,7 @@ fn reconcile_absent_vm(
         }
         changes.push(ReconcileChange {
             vm_id: expected.vm_id.to_string(),
-            resource: "vm_network",
+            resource: action::ResourceKind::VmNetwork,
             tap: expected.tap.clone(),
             reason: "VM runtime is absent but owned cleanup metadata remains".to_owned(),
             applied,
@@ -1382,7 +1383,7 @@ fn reconcile(
                 }
                 changes.push(ReconcileChange {
                     vm_id: expected.vm_id.to_string(),
-                    resource: "vm_runtime",
+                    resource: action::ResourceKind::VmRuntime,
                     tap: expected.tap.clone(),
                     reason: "systemd unit is missing; create TAP and start VM".to_owned(),
                     applied,
@@ -1460,7 +1461,7 @@ fn reconcile(
             }
             changes.push(ReconcileChange {
                 vm_id: expected.vm_id.to_string(),
-                resource: "bpf_vm_registration",
+                resource: action::ResourceKind::BpfVmRegistration,
                 tap: expected.tap.clone(),
                 reason,
                 applied,
@@ -1489,7 +1490,7 @@ fn reconcile(
                 }
                 changes.push(ReconcileChange {
                     vm_id: expected.vm_id.to_string(),
-                    resource: "tc_attachment",
+                    resource: action::ResourceKind::TcAttachment,
                     tap: expected.tap.clone(),
                     reason: "from_vm is not attached to TAP ingress".to_owned(),
                     applied,
@@ -1518,7 +1519,7 @@ fn reconcile(
             }
             changes.push(ReconcileChange {
                 vm_id: expected.vm_id.to_string(),
-                resource: "egress_policy",
+                resource: action::ResourceKind::EgressPolicy,
                 tap: expected.tap.clone(),
                 reason: format_sg_diff(&additions, &removals),
                 applied,
@@ -2191,7 +2192,10 @@ mod tests {
         assert!(!report.converged);
         assert!(report.blockers.is_empty());
         assert_eq!(report.changes.len(), 1);
-        assert_eq!(report.changes[0].resource, "tc_attachment");
+        assert_eq!(
+            report.changes[0].resource,
+            action::ResourceKind::TcAttachment
+        );
         assert_eq!(
             report.changes[0].reason,
             "from_vm is not attached to TAP ingress"
@@ -2232,7 +2236,7 @@ mod tests {
         assert!(!report.converged);
         assert!(report.blockers.is_empty());
         assert_eq!(report.changes.len(), 1);
-        assert_eq!(report.changes[0].resource, "vm_runtime");
+        assert_eq!(report.changes[0].resource, action::ResourceKind::VmRuntime);
         assert!(!report.changes[0].applied);
     }
 
@@ -2283,7 +2287,10 @@ mod tests {
         assert!(!report.converged);
         assert!(report.blockers.is_empty());
         assert_eq!(report.changes.len(), 1);
-        assert_eq!(report.changes[0].resource, "egress_policy");
+        assert_eq!(
+            report.changes[0].resource,
+            action::ResourceKind::EgressPolicy
+        );
         assert_eq!(report.changes[0].reason, "add=[172.30.0.1/32] remove=[]");
         assert!(!report.changes[0].applied);
     }
@@ -2306,7 +2313,10 @@ mod tests {
         assert!(!report.converged);
         assert!(report.blockers.is_empty());
         assert_eq!(report.changes.len(), 1);
-        assert_eq!(report.changes[0].resource, "egress_policy");
+        assert_eq!(
+            report.changes[0].resource,
+            action::ResourceKind::EgressPolicy
+        );
         assert_eq!(report.changes[0].reason, "add=[] remove=[10.0.0.0/8]");
         assert!(!report.changes[0].applied);
     }
