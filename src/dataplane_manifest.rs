@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const MANIFEST_SCHEMA_VERSION: u32 = 1;
-const MAP_ABI: &str = "vmswitch-map-abi-v1";
+const MAP_ABI: &str = "vmswitch-map-abi-v2";
 const MANAGER: &str = "vmswitch";
 const KNOWN_MAPS: &[&str] = &[
     "vm_by_ifindex",
@@ -14,6 +14,7 @@ const KNOWN_MAPS: &[&str] = &[
     "remote_by_ip",
     "sg_allow",
     "stats",
+    "dataplane_config",
 ];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -132,6 +133,6 @@ mod tests {
     fn map_abi_is_explicit_and_versioned() {
         let manifest = expected(b"object", Phase::Active);
         assert_eq!(manifest.schema_version, 1);
-        assert_eq!(manifest.map_abi, "vmswitch-map-abi-v1");
+        assert_eq!(manifest.map_abi, "vmswitch-map-abi-v2");
     }
 }

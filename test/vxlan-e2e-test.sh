@@ -173,6 +173,13 @@ docker exec "$HOST_B" "$BIN" add-remote-vm --tenant "$TENANT" --ip "$VM_A_IP" --
 docker exec "$HOST_A" ip netns exec vm ip neigh replace "$VM_B_IP" lladdr "$VM_B_MAC" dev eth0 nud permanent
 docker exec "$HOST_B" ip netns exec vm ip neigh replace "$VM_A_IP" lladdr "$VM_A_MAC" dev eth0 nud permanent
 
+info "T0b: TAPだけの再attachでnode-wide VXLAN設定を保持"
+if docker exec "$HOST_A" "$BIN" attach --dev veth-vm >/dev/null; then
+  ok "TC drift修復相当の再attachが成功した"
+else
+  ng "TAPの再attachに失敗した"
+fi
+
 info "T1: 同一テナントの2ホスト間VXLAN ping"
 a_encap_before=$(counter "$HOST_A" encap_redirect)
 b_rx_before=$(counter "$HOST_B" rx_overlay)

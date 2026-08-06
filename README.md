@@ -103,8 +103,8 @@ sudo ./target/release/vmswitch agent \
 ### この環境で確認できたこと
 
 - `nix develop` による再現可能なビルド環境 (clang 18.1.8 / libbpf 1.7.0 / cargo 1.97 / bpftool 7.7.0)
-- eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 5 マップ / 535 命令スロット)
-- BTF の生成確認 (`.maps` DATASEC に pinning 付き 5 マップ、`struct vm_meta` 24 バイト、`struct remote_meta` 8 バイト)
+- eBPF プログラムのコンパイル (`-Wall -Werror` 通過、2 プログラム / 6 マップ)
+- BTF の生成確認 (`.maps` DATASEC に pinning 付き6マップ、`struct vm_meta` 24バイト、`struct remote_meta` 8バイト、runtime dataplane config 16バイト)
 - Rust ローダのビルド、Clippy (`-D warnings`)、ユニットテスト 57 件
 - 特権付き一時コンテナ内で verifier、TC attach、マップ pinning、netns テスト **12 項目すべて通過**
 - 3コンテナによるVXLAN end-to-endテスト **8項目すべて通過**

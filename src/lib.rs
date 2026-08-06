@@ -39,7 +39,7 @@ use model::*;
 
 use anyhow::{anyhow, Context, Result};
 use aya::maps::lpm_trie::Key as LpmKey;
-use aya::maps::{HashMap as BpfHashMap, LpmTrie, Map, MapData, PerCpuArray};
+use aya::maps::{Array, HashMap as BpfHashMap, LpmTrie, Map, MapData, PerCpuArray};
 use aya::programs::tc::{NlOptions, TcAttachOptions};
 use aya::programs::{tc, SchedClassifier, TcAttachType};
 use aya::{EbpfLoader, Pod};
@@ -72,6 +72,17 @@ struct SgKeyBody {
     addr: u32,
 }
 unsafe impl Pod for SgKeyBody {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct DataplaneConfig {
+    schema_version: u32,
+    vxlan_ifindex: u32,
+    uplink_ifindex: u32,
+    flags: u32,
+}
+unsafe impl Pod for DataplaneConfig {}
+const _: () = assert!(std::mem::size_of::<DataplaneConfig>() == 16);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct SgRule {
@@ -2214,22 +2225,28 @@ fn cmd_attach(
     std::fs::create_dir_all(PIN_PATH).ok();
     dataplane_manifest::prepare(std::path::Path::new(PIN_PATH), BPF_OBJ)?;
 
-    let vxlan_ifindex = match &vxlan {
-        Some(d) => ifindex_of(d)?,
-        None => 0u32,
-    };
-    let uplink_ifindex = match &uplink {
-        Some(d) => ifindex_of(d)?,
-        None => 0u32,
-    };
-
-    // ロード前に定数を注入する (BPF 側の volatile const)
     let mut ebpf = EbpfLoader::new()
         .map_pin_path(PIN_PATH)
-        .set_global("cfg_vxlan_ifindex", &vxlan_ifindex, true)
-        .set_global("cfg_uplink_ifindex", &uplink_ifindex, true)
         .load(BPF_OBJ)
         .context("failed to load BPF object")?;
+
+    // 未指定フィールドは既存値を保持する。TC drift修復の `attach --dev`
+    // がnode-wide VXLAN設定を0へ戻さないために必要。
+    {
+        let map = ebpf
+            .map_mut("dataplane_config")
+            .ok_or_else(|| anyhow!("map dataplane_config not found"))?;
+        let mut config_map: Array<_, DataplaneConfig> = Array::try_from(map)?;
+        let mut config = config_map.get(&0, 0).unwrap_or_default();
+        config.schema_version = 1;
+        if let Some(device) = &vxlan {
+            config.vxlan_ifindex = ifindex_of(device)?;
+        }
+        if let Some(device) = &uplink {
+            config.uplink_ifindex = ifindex_of(device)?;
+        }
+        config_map.set(0, config, 0)?;
+    }
 
     // VM 側デバイス: TC ingress に from_vm
     {
