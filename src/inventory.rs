@@ -297,6 +297,7 @@ mod tests {
             schema_version: CURRENT_DESIRED_SCHEMA_VERSION,
             node: DesiredNode::default(),
             networks: Vec::new(),
+            overlay: None,
             remote_endpoints: None,
             volumes: Vec::new(),
             vms: Vec::new(),

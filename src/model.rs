@@ -39,6 +39,8 @@ pub(crate) struct DesiredState {
     pub(crate) node: DesiredNode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) networks: Vec<DesiredNetwork>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) overlay: Option<crate::overlay::DesiredOverlay>,
     /// `None` preserves CLI-managed remote entries. `Some` makes the list
     /// authoritative, including `Some(vec![])` which removes every entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,6 +209,8 @@ pub(crate) struct ReconcileReport {
     pub(crate) network_changes: Vec<crate::network::ReconcileChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) remote_endpoint_changes: Vec<crate::remote_endpoint::ReconcileChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) overlay_changes: Vec<crate::overlay::ReconcileChange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) actions: Vec<crate::action::ActionNode>,
     pub(crate) blockers: Vec<String>,

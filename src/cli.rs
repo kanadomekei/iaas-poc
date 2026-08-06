@@ -16,7 +16,7 @@ pub(crate) enum Cmd {
     /// BPF をロードして TAP / vxlan デバイスにアタッチする
     Attach {
         /// VM 側デバイス (TAP または veth)。複数指定可
-        #[arg(long = "dev", required = true)]
+        #[arg(long = "dev")]
         devs: Vec<String>,
         /// collect_md モードの vxlan デバイス (省略可)
         #[arg(long)]
@@ -160,6 +160,19 @@ mod tests {
                 vtep
             } if ip == Ipv4Addr::new(10, 0, 0, 99)
                 && vtep == Ipv4Addr::new(192, 168, 1, 20)
+        ));
+    }
+
+    #[test]
+    fn parses_overlay_only_attach() {
+        let cli = Cli::try_parse_from(["vmswitch", "attach", "--vxlan", "vxlan0"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Attach {
+                devs,
+                vxlan: Some(device),
+                ..
+            } if devs.is_empty() && device == "vxlan0"
         ));
     }
 
