@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::identity::VmId;
+use crate::identity::{VmId, VolumeId};
 use crate::volume::{DesiredVolume, ReconcileChange as VolumeReconcileChange};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -40,9 +40,25 @@ pub(crate) struct DesiredState {
 }
 
 impl DesiredState {
-    pub(crate) fn normalize_legacy_schema(&mut self) {
+    pub(crate) fn normalize(&mut self) {
         if self.schema_version == 1 {
             self.schema_version = CURRENT_DESIRED_SCHEMA_VERSION;
+        }
+        let volume_paths = self
+            .volumes
+            .iter()
+            .map(|volume| (volume.volume_id.clone(), crate::volume::device_path(volume)))
+            .collect::<std::collections::HashMap<_, _>>();
+        for disk in self
+            .vms
+            .iter_mut()
+            .filter_map(|vm| vm.launch.as_mut())
+            .flat_map(|launch| &mut launch.disks)
+        {
+            disk.resolved_path = disk
+                .volume_ref
+                .as_ref()
+                .and_then(|volume_id| volume_paths.get(volume_id).cloned());
         }
     }
 }
@@ -98,7 +114,12 @@ pub(crate) struct DesiredLaunch {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesiredDisk {
-    pub(crate) path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) volume_ref: Option<VolumeId>,
+    #[serde(skip)]
+    pub(crate) resolved_path: Option<PathBuf>,
     #[serde(default)]
     pub(crate) image_type: Option<DesiredDiskImageType>,
     #[serde(default)]
@@ -107,6 +128,12 @@ pub(crate) struct DesiredDisk {
     pub(crate) disable_io_uring: bool,
     #[serde(default)]
     pub(crate) disable_aio: bool,
+}
+
+impl DesiredDisk {
+    pub(crate) fn effective_path(&self) -> Option<&std::path::Path> {
+        self.resolved_path.as_deref().or(self.path.as_deref())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]

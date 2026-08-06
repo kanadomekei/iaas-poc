@@ -208,6 +208,11 @@ backingを指定容量まで拡張する。templateより小さい容量、block
 異なる既存backingは安全のためblockする。既存の`backing_file`は上書きしない。backing作成とublk起動は
 別々のreconcile周期で行い、古い観測結果との競合を避ける。
 
+VMからmanaged volumeを接続するときはdevice番号を直接重複記述せず、diskに
+`{ "volume_ref": "vm002-root" }`を指定する。Agentは参照先volumeの`device_id`から実際の
+`/dev/ublkbN`を解決する。外部ファイル・外部block deviceには従来の`path`を使う。`path`と
+`volume_ref`の同時指定、未指定、存在しないvolume、`state: "absent"`のvolume参照は拒否する。
+
 Agentがprovisionしたbackingには、同じdirectoryへ
 `<backing_file>.vmswitch-owner.json`という所有権メタデータもatomicに作成する。メタデータには
 schema version、管理主体、volume ID、backing path、作成元template、期待容量、作成時刻を記録する。
