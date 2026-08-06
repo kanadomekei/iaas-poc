@@ -27,6 +27,7 @@ mod inventory;
 mod model;
 mod network;
 mod reconcile_lock;
+mod remote_endpoint;
 mod systemd_unit;
 mod volume;
 
@@ -62,15 +63,6 @@ struct VmMeta {
 }
 unsafe impl Pod for VmMeta {}
 const _: () = assert!(std::mem::size_of::<VmMeta>() == 24);
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct RemoteMeta {
-    tenant_id: u32,
-    vtep_ipv4: u32, // network byte order
-}
-unsafe impl Pod for RemoteMeta {}
-const _: () = assert!(std::mem::size_of::<RemoteMeta>() == 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -658,6 +650,65 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
         .filter(|network| !network.is_present())
         .map(|network| network.bridge.as_str())
         .collect::<std::collections::HashSet<_>>();
+    if let Some(remote_endpoints) = &desired.remote_endpoints {
+        let local_vm_ips = desired
+            .vms
+            .iter()
+            .filter(|vm| vm.is_present())
+            .map(|vm| vm.ipv4)
+            .collect::<std::collections::HashSet<_>>();
+        let networks = desired
+            .networks
+            .iter()
+            .map(|network| (&network.network_id, network))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut endpoint_ips = std::collections::HashSet::new();
+        for endpoint in remote_endpoints {
+            if !endpoint_ips.insert(endpoint.ipv4) {
+                return Err(anyhow!(
+                    "duplicate desired remote endpoint IPv4: {}",
+                    endpoint.ipv4
+                ));
+            }
+            if local_vm_ips.contains(&endpoint.ipv4) {
+                return Err(anyhow!(
+                    "remote endpoint IPv4 {} conflicts with a local VM",
+                    endpoint.ipv4
+                ));
+            }
+            let network = networks.get(&endpoint.network_ref).ok_or_else(|| {
+                anyhow!(
+                    "remote endpoint {} references unknown network {}",
+                    endpoint.ipv4,
+                    endpoint.network_ref
+                )
+            })?;
+            if !network.is_present() {
+                return Err(anyhow!(
+                    "remote endpoint {} references absent network {}",
+                    endpoint.ipv4,
+                    endpoint.network_ref
+                ));
+            }
+            if network.tenant_id.is_none() {
+                return Err(anyhow!(
+                    "remote endpoint {} requires tenant_id on network {}",
+                    endpoint.ipv4,
+                    endpoint.network_ref
+                ));
+            }
+            if endpoint.ipv4.is_unspecified()
+                || endpoint.ipv4.is_multicast()
+                || endpoint.vtep.is_unspecified()
+                || endpoint.vtep.is_multicast()
+            {
+                return Err(anyhow!(
+                    "remote endpoint {} has an invalid unicast IPv4 or VTEP",
+                    endpoint.ipv4
+                ));
+            }
+        }
+    }
     let mut volume_ids = std::collections::HashSet::new();
     let mut volume_device_ids = std::collections::HashSet::new();
     for volume in &desired.volumes {
@@ -740,6 +791,24 @@ fn validate_desired_state(desired: &DesiredState) -> Result<()> {
                     "VM {} launch references a network whose desired state is absent",
                     vm.vm_id
                 ));
+            }
+            if let Some(network_id) = &launch.network_ref {
+                if let Some(tenant_id) = desired
+                    .networks
+                    .iter()
+                    .find(|network| &network.network_id == network_id)
+                    .and_then(|network| network.tenant_id)
+                {
+                    if tenant_id != vm.tenant_id {
+                        return Err(anyhow!(
+                            "VM {} tenant_id {} does not match network {} tenant_id {}",
+                            vm.vm_id,
+                            vm.tenant_id,
+                            network_id,
+                            tenant_id
+                        ));
+                    }
+                }
             }
             if vm.is_present()
                 && launch
@@ -1639,10 +1708,11 @@ fn reconcile_with_deferred_vms(
         changes,
         volume_changes: Vec::new(),
         network_changes: Vec::new(),
+        remote_endpoint_changes: Vec::new(),
         actions: Vec::new(),
         blockers,
     };
-    report.actions = build_action_graph(desired, &report.changes, &[], &[], apply);
+    report.actions = build_action_graph(desired, &report.changes, &[], &[], &[], apply);
     report
 }
 
@@ -1651,6 +1721,7 @@ fn build_action_graph(
     vm_changes: &[ReconcileChange],
     volume_changes: &[volume::ReconcileChange],
     network_changes: &[network::ReconcileChange],
+    remote_endpoint_changes: &[remote_endpoint::ReconcileChange],
     apply: bool,
 ) -> Vec<action::ActionNode> {
     use action::{ActionId, ActionNode, ActionState, ActionSubject, ResourceKind};
@@ -1693,6 +1764,15 @@ fn build_action_graph(
                 change_state(change.applied),
             )
         }))
+        .chain(remote_endpoint_changes.iter().map(|change| {
+            (
+                ActionId {
+                    subject: ActionSubject::RemoteEndpoint(change.ipv4),
+                    resource: ResourceKind::RemoteEndpoint,
+                },
+                change_state(change.applied),
+            )
+        }))
         .collect::<std::collections::HashMap<_, _>>();
 
     let mut ids = Vec::new();
@@ -1709,6 +1789,12 @@ fn build_action_graph(
             subject: ActionSubject::Network(network.network_id.clone()),
             resource: ResourceKind::NetworkBridge,
         });
+    }
+    if let Some(remote_endpoints) = &desired.remote_endpoints {
+        ids.extend(remote_endpoints.iter().map(|endpoint| ActionId {
+            subject: ActionSubject::RemoteEndpoint(endpoint.ipv4),
+            resource: ResourceKind::RemoteEndpoint,
+        }));
     }
     for vm in &desired.vms {
         ids.push(ActionId {
@@ -1773,6 +1859,19 @@ fn build_action_graph(
                 subject: ActionSubject::Vm(vm_id.clone()),
                 resource: ResourceKind::VmRuntime,
             }],
+            (ActionSubject::RemoteEndpoint(ipv4), ResourceKind::RemoteEndpoint) => desired
+                .remote_endpoints
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .find(|endpoint| &endpoint.ipv4 == ipv4)
+                .map(|endpoint| {
+                    vec![ActionId {
+                        subject: ActionSubject::Network(endpoint.network_ref.clone()),
+                        resource: ResourceKind::NetworkBridge,
+                    }]
+                })
+                .unwrap_or_default(),
             (
                 ActionSubject::Vm(vm_id),
                 ResourceKind::BpfVmRegistration
@@ -1903,6 +2002,14 @@ fn reconcile_from_path(
     }
     let network_report = network::reconcile(&desired.networks, apply);
     let volume_report = volume::reconcile(&desired.volumes, apply);
+    let deferred_remote_networks = network_report
+        .changes
+        .iter()
+        .filter(|change| apply && !change.applied)
+        .map(|change| change.network_id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let remote_endpoint_report =
+        remote_endpoint::reconcile(&desired, apply, &deferred_remote_networks);
 
     // A VM that references a volume changed in this cycle must wait for a new
     // observation. Unrelated VMs remain independently repairable.
@@ -1940,18 +2047,22 @@ fn reconcile_from_path(
         reconcile_with_deferred_vms(&desired, &observed, &observed_sg, apply, &deferred_vm_ids);
     report.volume_changes = volume_report.changes;
     report.network_changes = network_report.changes;
+    report.remote_endpoint_changes = remote_endpoint_report.changes;
     report.actions = build_action_graph(
         &desired,
         &report.changes,
         &report.volume_changes,
         &report.network_changes,
+        &report.remote_endpoint_changes,
         apply,
     );
     report.blockers.extend(volume_report.blockers);
     report.blockers.extend(network_report.blockers);
+    report.blockers.extend(remote_endpoint_report.blockers);
     report.converged = report.converged
         && volume_report.converged
         && network_report.converged
+        && remote_endpoint_report.converged
         && report.blockers.is_empty();
     if apply && report.blockers.is_empty() {
         if let Some(inventory_path) = inventory_path {
@@ -1993,6 +2104,13 @@ fn cmd_reconcile(
             println!(
                 "  {action}: network {} {} on {} ({})",
                 change.network_id, change.resource, change.bridge, change.reason
+            );
+        }
+        for change in &report.remote_endpoint_changes {
+            let action = if change.applied { "applied" } else { "planned" };
+            println!(
+                "  {action}: remote endpoint {} ({})",
+                change.ipv4, change.reason
             );
         }
         for blocker in &report.blockers {
@@ -2239,15 +2357,7 @@ fn cmd_add_vm(dev: &str, vm_id: u32, tenant: u32, ip: Ipv4Addr, mac: &str) -> Re
 }
 
 fn cmd_add_remote_vm(tenant: u32, ip: Ipv4Addr, vtep: Ipv4Addr) -> Result<()> {
-    let ip_be = u32::from_ne_bytes(ip.octets());
-    let meta = RemoteMeta {
-        tenant_id: tenant,
-        vtep_ipv4: u32::from_ne_bytes(vtep.octets()),
-    };
-
-    let mut remote_by_ip: BpfHashMap<_, u32, RemoteMeta> = open_pinned("remote_by_ip")?;
-    remote_by_ip.insert(ip_be, meta, 0)?;
-
+    remote_endpoint::register(tenant, ip, vtep)?;
     println!("registered remote tenant={tenant} ip={ip} vtep={vtep}");
     Ok(())
 }
@@ -2378,6 +2488,7 @@ mod tests {
             schema_version: CURRENT_DESIRED_SCHEMA_VERSION,
             node: DesiredNode::default(),
             networks: Vec::new(),
+            remote_endpoints: None,
             volumes: Vec::new(),
             vms: vec![DesiredVm {
                 vm_id: "vm001".parse().unwrap(),
@@ -2813,6 +2924,7 @@ mod tests {
             schema_version: CURRENT_DESIRED_SCHEMA_VERSION,
             node: DesiredNode::default(),
             networks: Vec::new(),
+            remote_endpoints: None,
             volumes: vec![DesiredVolume {
                 volume_id: "future-root".parse().unwrap(),
                 device_id,
@@ -2962,7 +3074,7 @@ mod tests {
                 applied: false,
             },
         ];
-        let graph = build_action_graph(&desired, &changes, &[], &[], true);
+        let graph = build_action_graph(&desired, &changes, &[], &[], &[], true);
         assert!(action::validate_graph(&graph).is_ok());
         let runtime = graph
             .iter()
@@ -3063,6 +3175,7 @@ mod tests {
         desired.networks.push(network::DesiredNetwork {
             network_id: "tenant-a".parse().unwrap(),
             bridge: "br-tenant-a".to_owned(),
+            tenant_id: Some(7),
             mtu: Some(1500),
             state: network::DesiredNetworkState::Present,
         });
@@ -3094,6 +3207,43 @@ mod tests {
         desired.vms[0].launch.as_mut().unwrap().network_ref =
             Some("missing-network".parse().unwrap());
         desired.normalize();
+        assert!(validate_desired_state(&desired).is_err());
+    }
+
+    #[test]
+    fn validates_authoritative_remote_endpoints() {
+        let mut desired = desired_fixture();
+        desired.networks.push(network::DesiredNetwork {
+            network_id: "tenant-a".parse().unwrap(),
+            bridge: "br-tenant-a".to_owned(),
+            tenant_id: Some(7),
+            mtu: Some(1500),
+            state: network::DesiredNetworkState::Present,
+        });
+        desired.remote_endpoints = Some(vec![remote_endpoint::DesiredRemoteEndpoint {
+            network_ref: "tenant-a".parse().unwrap(),
+            ipv4: Ipv4Addr::new(10, 0, 0, 99),
+            vtep: Ipv4Addr::new(192, 0, 2, 20),
+        }]);
+        desired.normalize();
+        assert!(validate_desired_state(&desired).is_ok());
+
+        desired
+            .remote_endpoints
+            .as_mut()
+            .unwrap()
+            .push(remote_endpoint::DesiredRemoteEndpoint {
+                network_ref: "tenant-a".parse().unwrap(),
+                ipv4: Ipv4Addr::new(10, 0, 0, 99),
+                vtep: Ipv4Addr::new(192, 0, 2, 21),
+            });
+        assert!(validate_desired_state(&desired).is_err());
+
+        desired.remote_endpoints = Some(vec![remote_endpoint::DesiredRemoteEndpoint {
+            network_ref: "tenant-a".parse().unwrap(),
+            ipv4: Ipv4Addr::new(172, 30, 0, 11),
+            vtep: Ipv4Addr::new(192, 0, 2, 20),
+        }]);
         assert!(validate_desired_state(&desired).is_err());
     }
 

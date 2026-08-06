@@ -31,6 +31,8 @@ pub(crate) struct DesiredNetwork {
     pub(crate) network_id: NetworkId,
     pub(crate) bridge: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tenant_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mtu: Option<u32>,
     #[serde(default, skip_serializing_if = "DesiredNetworkState::is_present")]
     pub(crate) state: DesiredNetworkState,
@@ -303,6 +305,7 @@ mod tests {
         let mut network = DesiredNetwork {
             network_id: "tenant-a".parse().unwrap(),
             bridge: "br-tenant-a".to_owned(),
+            tenant_id: Some(7),
             mtu: Some(1500),
             state: DesiredNetworkState::Present,
         };
@@ -319,6 +322,7 @@ mod tests {
         let network = DesiredNetwork {
             network_id: "dry-run".parse().unwrap(),
             bridge: format!("br-n{}", std::process::id() % 1_000_000),
+            tenant_id: Some(7),
             mtu: Some(1500),
             state: DesiredNetworkState::Present,
         };
