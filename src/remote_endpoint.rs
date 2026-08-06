@@ -45,6 +45,7 @@ pub(crate) struct ReconcileReport {
 }
 
 fn open_map() -> Result<BpfHashMap<MapData, u32, RemoteMeta>> {
+    crate::dataplane_manifest::validate(PathBuf::from(PIN_PATH).as_path(), crate::BPF_OBJ)?;
     let path = PathBuf::from(PIN_PATH).join(MAP_NAME);
     let map = Map::HashMap(
         MapData::from_pin(&path).with_context(|| format!("open pinned map {}", path.display()))?,
