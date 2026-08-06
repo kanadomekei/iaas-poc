@@ -31,6 +31,7 @@ mod network;
 mod overlay;
 mod reconcile_lock;
 mod remote_endpoint;
+mod runtime_journal;
 mod systemd_unit;
 mod volume;
 
@@ -2040,6 +2041,13 @@ fn reconcile_from_path(
             inventory::validate_existing(inventory_path, desired_path)?;
         }
     }
+    let reconcile_journal = if apply {
+        inventory_path
+            .map(|inventory_path| runtime_journal::begin(inventory_path, desired_path))
+            .transpose()?
+    } else {
+        None
+    };
     let overlay_report = overlay::reconcile(desired.overlay.as_ref(), apply);
     let network_report = network::reconcile(&desired.networks, apply);
     let volume_report = volume::reconcile(&desired.volumes, apply);
@@ -2118,6 +2126,9 @@ fn reconcile_from_path(
         if let Some(inventory_path) = inventory_path {
             inventory::checkpoint(inventory_path, desired_path, &desired)?;
         }
+    }
+    if let Some(journal) = reconcile_journal {
+        journal.finish(&report)?;
     }
     Ok(report)
 }
