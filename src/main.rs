@@ -19,6 +19,7 @@ use std::time::Duration;
 
 mod cli;
 mod command;
+mod inventory;
 mod model;
 mod volume;
 
@@ -140,14 +141,22 @@ fn main() -> Result<()> {
             desired,
             apply,
             json,
-        } => cmd_reconcile(&desired, apply, json),
+            inventory,
+        } => cmd_reconcile(&desired, inventory.as_deref(), apply, json),
         Cmd::WriteDesired { from, out } => cmd_write_desired(&from, &out),
         Cmd::Agent {
             desired,
+            inventory,
             interval_ms,
             iterations,
             json,
-        } => cmd_agent(&desired, interval_ms, iterations, json),
+        } => cmd_agent(
+            &desired,
+            inventory.as_deref(),
+            interval_ms,
+            iterations,
+            json,
+        ),
         Cmd::DumpObj { out } => {
             std::fs::write(&out, BPF_OBJ)?;
             println!("wrote {} bytes to {out}", BPF_OBJ.len());
@@ -1042,11 +1051,7 @@ fn launch_vm(vm: &DesiredVm) -> Result<()> {
             .arg("--firmware")
             .arg(&launch.firmware);
         for disk in &launch.disks {
-            let mut value = format!("path={}", disk.path.display());
-            if disk.readonly {
-                value.push_str(",readonly=on");
-            }
-            start.arg("--disk").arg(value);
+            start.arg("--disk").arg(cloud_hypervisor_disk_arg(disk));
         }
         start
             .arg("--cpus")
@@ -1086,6 +1091,24 @@ fn launch_vm(vm: &DesiredVm) -> Result<()> {
         }
     }
     result
+}
+
+fn cloud_hypervisor_disk_arg(disk: &DesiredDisk) -> String {
+    let mut value = format!("path={}", disk.path.display());
+    if let Some(image_type) = disk.image_type {
+        value.push_str(",image_type=");
+        value.push_str(image_type.as_str());
+    }
+    if disk.readonly {
+        value.push_str(",readonly=on");
+    }
+    if disk.disable_io_uring {
+        value.push_str(",_disable_io_uring=on");
+    }
+    if disk.disable_aio {
+        value.push_str(",_disable_aio=on");
+    }
+    value
 }
 
 fn bpf_registration_matches(desired: &DesiredVm, actual: &ObservedBpfVm) -> Result<bool> {
@@ -1538,21 +1561,36 @@ fn load_desired_state(desired_path: &std::path::Path) -> Result<DesiredState> {
     Ok(desired)
 }
 
-fn reconcile_from_path(desired_path: &std::path::Path, apply: bool) -> Result<ReconcileReport> {
+fn reconcile_from_path(
+    desired_path: &std::path::Path,
+    inventory_path: Option<&std::path::Path>,
+    apply: bool,
+) -> Result<ReconcileReport> {
     let desired = load_desired_state(desired_path)?;
+    if apply {
+        if let Some(inventory_path) = inventory_path {
+            inventory::validate_existing(inventory_path, desired_path)?;
+        }
+    }
     let volume_report = volume::reconcile(&desired.volumes, apply);
 
     // A VM may reference /dev/ublkbN.  After creating or recovering a volume,
     // defer VM work until the next observation cycle instead of racing udev or
     // launching with a stale pre-volume snapshot.
     if apply && volume_report.changes.iter().any(|change| change.applied) {
-        return Ok(ReconcileReport {
+        let report = ReconcileReport {
             apply,
             converged: volume_report.converged,
             changes: Vec::new(),
             volume_changes: volume_report.changes,
             blockers: volume_report.blockers,
-        });
+        };
+        if report.blockers.is_empty() {
+            if let Some(inventory_path) = inventory_path {
+                inventory::checkpoint(inventory_path, desired_path, &desired)?;
+            }
+        }
+        return Ok(report);
     }
 
     let observed = observe_vms()?;
@@ -1574,11 +1612,21 @@ fn reconcile_from_path(desired_path: &std::path::Path, apply: bool) -> Result<Re
     report.volume_changes = volume_report.changes;
     report.blockers.extend(volume_report.blockers);
     report.converged = report.converged && volume_report.converged && report.blockers.is_empty();
+    if apply && report.blockers.is_empty() {
+        if let Some(inventory_path) = inventory_path {
+            inventory::checkpoint(inventory_path, desired_path, &desired)?;
+        }
+    }
     Ok(report)
 }
 
-fn cmd_reconcile(desired_path: &std::path::Path, apply: bool, json: bool) -> Result<()> {
-    let report = reconcile_from_path(desired_path, apply)?;
+fn cmd_reconcile(
+    desired_path: &std::path::Path,
+    inventory_path: Option<&std::path::Path>,
+    apply: bool,
+    json: bool,
+) -> Result<()> {
+    let report = reconcile_from_path(desired_path, inventory_path, apply)?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1680,6 +1728,7 @@ fn cmd_write_desired(from: &std::path::Path, out: &std::path::Path) -> Result<()
 
 fn cmd_agent(
     desired_path: &std::path::Path,
+    inventory_path: Option<&std::path::Path>,
     interval_ms: u64,
     iterations: Option<u64>,
     json: bool,
@@ -1696,7 +1745,7 @@ fn cmd_agent(
     let mut iteration = 0u64;
     loop {
         iteration += 1;
-        let tick = match reconcile_from_path(desired_path, true) {
+        let tick = match reconcile_from_path(desired_path, inventory_path, true) {
             Ok(report) => AgentTick {
                 iteration,
                 converged: report.converged,
@@ -2052,6 +2101,7 @@ mod tests {
             rublk: PathBuf::from("/usr/local/bin/rublk"),
             backing_file: PathBuf::from("/var/lib/iaas/volumes/root.raw"),
             source_template: None,
+            capacity_bytes: None,
             logical_block_size: None,
             buffered_io: false,
             state: volume::DesiredVolumeState::Present,
@@ -2216,7 +2266,10 @@ mod tests {
             firmware: PathBuf::from("/var/lib/iaas/firmware"),
             disks: vec![DesiredDisk {
                 path: PathBuf::from("/var/lib/iaas/vm001.raw"),
+                image_type: None,
                 readonly: false,
+                disable_io_uring: false,
+                disable_aio: false,
             }],
             bridge: "br-iaas".to_owned(),
             cpus: 2,
@@ -2350,6 +2403,36 @@ mod tests {
     }
 
     #[test]
+    fn desired_state_validates_volume_capacity() {
+        let mut desired = desired_fixture();
+        desired.volumes = vec![desired_volume_fixture()];
+
+        desired.volumes[0].capacity_bytes = Some(10 * 1024 * 1024 * 1024);
+        assert!(validate_desired_state(&desired).is_ok());
+
+        desired.volumes[0].capacity_bytes = Some(0);
+        assert!(validate_desired_state(&desired).is_err());
+
+        desired.volumes[0].capacity_bytes = Some(513);
+        assert!(validate_desired_state(&desired).is_err());
+    }
+
+    #[test]
+    fn renders_cloud_hypervisor_disk_backend_flags() {
+        let disk = DesiredDisk {
+            path: PathBuf::from("/dev/ublkb0"),
+            image_type: Some(model::DesiredDiskImageType::Raw),
+            readonly: true,
+            disable_io_uring: true,
+            disable_aio: true,
+        };
+        assert_eq!(
+            cloud_hypervisor_disk_arg(&disk),
+            "path=/dev/ublkb0,image_type=raw,readonly=on,_disable_io_uring=on,_disable_aio=on"
+        );
+    }
+
+    #[test]
     fn desired_state_validates_volume_source_template() {
         let mut desired = desired_fixture();
         desired.volumes = vec![desired_volume_fixture()];
@@ -2376,7 +2459,10 @@ mod tests {
             firmware: PathBuf::from("/var/lib/iaas/firmware.fd"),
             disks: vec![DesiredDisk {
                 path: PathBuf::from("/dev/ublkb0"),
+                image_type: None,
                 readonly: false,
+                disable_io_uring: false,
+                disable_aio: false,
             }],
             bridge: "br-iaas".to_owned(),
             cpus: 1,
@@ -2410,6 +2496,7 @@ mod tests {
                 rublk,
                 backing_file: directory.join("future.raw"),
                 source_template: Some(source),
+                capacity_bytes: None,
                 logical_block_size: Some(512),
                 buffered_io: false,
                 state: volume::DesiredVolumeState::Present,
@@ -2428,7 +2515,10 @@ mod tests {
                     firmware,
                     disks: vec![DesiredDisk {
                         path: PathBuf::from(format!("/dev/ublkb{device_id}")),
+                        image_type: None,
                         readonly: false,
+                        disable_io_uring: false,
+                        disable_aio: false,
                     }],
                     bridge: "lo".to_owned(),
                     cpus: 1,
@@ -2505,6 +2595,13 @@ mod tests {
 
     #[test]
     fn agent_rejects_zero_interval_before_observing() {
-        assert!(cmd_agent(std::path::Path::new("/does/not/matter"), 0, None, false).is_err());
+        assert!(cmd_agent(
+            std::path::Path::new("/does/not/matter"),
+            None,
+            0,
+            None,
+            false
+        )
+        .is_err());
     }
 }

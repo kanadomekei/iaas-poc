@@ -83,7 +83,7 @@ start_target() {
   echo "BUFFERED_IOはtrueまたはfalseで指定してください" >&2
   exit 1
 }
-for cmd in "$RUBLK" cmp dd fallocate modprobe; do
+for cmd in "$RUBLK" blockdev cmp dd fallocate modprobe; do
   require_command "$cmd"
 done
 
@@ -99,16 +99,17 @@ modprobe ublk_drv 2>/dev/null || true
 
 mkdir -p "$WORK_DIR"
 fallocate -l 64M "$BACKING_FILE"
-dd if=/dev/urandom of="$PATTERN_FILE" bs=4096 count=1 status=none
+dd if=/dev/urandom of="$PATTERN_FILE" bs=4096 count=5 status=none
 
-echo "1回目: loop targetを作成してパターンを書き込み"
+echo "1回目: loop targetを作成してsector 0から5 pageを書き込み、block deviceをsync"
 start_target first
-dd if="$PATTERN_FILE" of="$DEVICE" bs=4096 count=1 oflag=direct conv=fsync status=none
+dd if="$PATTERN_FILE" of="$DEVICE" bs=4096 count=5 conv=fsync status=none
+blockdev --flushbufs "$DEVICE"
 stop_target
 
 echo "2回目: 同じbacking fileを再接続してパターンを読み込み"
 start_target second
-dd if="$DEVICE" of="$OBSERVED_FILE" bs=4096 count=1 iflag=direct status=none
+dd if="$DEVICE" of="$OBSERVED_FILE" bs=4096 count=5 iflag=direct status=none
 cmp "$PATTERN_FILE" "$OBSERVED_FILE"
 
 echo "PASS: ublk loop target persistence"

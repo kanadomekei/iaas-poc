@@ -40,7 +40,7 @@ impl DeletionPolicy {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DesiredVolume {
     pub(crate) volume_id: String,
@@ -49,6 +49,8 @@ pub(crate) struct DesiredVolume {
     pub(crate) backing_file: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) source_template: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) capacity_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) logical_block_size: Option<u32>,
     #[serde(default)]
@@ -103,6 +105,22 @@ impl DesiredVolume {
                 self.volume_id
             ));
         }
+        if self.capacity_bytes == Some(0) {
+            return Err(anyhow!(
+                "capacity_bytes must be greater than zero for volume {}",
+                self.volume_id
+            ));
+        }
+        if let Some(capacity) = self.capacity_bytes {
+            let block_size = u64::from(self.logical_block_size.unwrap_or(512));
+            if capacity % block_size != 0 {
+                return Err(anyhow!(
+                    "capacity_bytes must be aligned to logical_block_size {} for volume {}",
+                    block_size,
+                    self.volume_id
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -116,6 +134,8 @@ struct OwnershipMetadata {
     volume_id: String,
     backing_file: PathBuf,
     source_template: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capacity_bytes: Option<u64>,
     created_at_unix_secs: u64,
 }
 
@@ -132,6 +152,7 @@ impl OwnershipMetadata {
             volume_id: volume.volume_id.clone(),
             backing_file: volume.backing_file.clone(),
             source_template: source_template.to_path_buf(),
+            capacity_bytes: volume.capacity_bytes,
             created_at_unix_secs,
         })
     }
@@ -160,6 +181,13 @@ impl OwnershipMetadata {
                 "ownership metadata backing_file mismatch: expected {}, got {}",
                 volume.backing_file.display(),
                 self.backing_file.display()
+            ));
+        }
+        if self.capacity_bytes != volume.capacity_bytes {
+            return Err(anyhow!(
+                "ownership metadata capacity_bytes mismatch: expected {:?}, got {:?}",
+                volume.capacity_bytes,
+                self.capacity_bytes
             ));
         }
         Ok(())
@@ -407,6 +435,17 @@ pub(crate) fn validate_prerequisites(volume: &DesiredVolume) -> Result<()> {
     }
     match std::fs::metadata(&volume.backing_file) {
         Ok(backing) if backing.is_file() => {
+            if volume
+                .capacity_bytes
+                .is_some_and(|capacity| capacity != backing.len())
+            {
+                return Err(anyhow!(
+                    "backing_file size mismatch for volume {}: expected {}, got {}",
+                    volume.volume_id,
+                    volume.capacity_bytes.expect("checked above"),
+                    backing.len()
+                ));
+            }
             validate_ownership(volume)?;
             Ok(())
         }
@@ -448,6 +487,17 @@ fn validate_provisioning_source(volume: &DesiredVolume) -> Result<()> {
             "source_template is not a regular file for volume {}: {}",
             volume.volume_id,
             source.display()
+        ));
+    }
+    if volume
+        .capacity_bytes
+        .is_some_and(|capacity| capacity < source_metadata.len())
+    {
+        return Err(anyhow!(
+            "capacity_bytes is smaller than source_template for volume {}: capacity {}, source {}",
+            volume.volume_id,
+            volume.capacity_bytes.expect("checked above"),
+            source_metadata.len()
         ));
     }
     let parent = volume.backing_file.parent().ok_or_else(|| {
@@ -590,12 +640,25 @@ fn provision_backing(volume: &DesiredVolume) -> Result<()> {
         )?;
 
         let source_len = std::fs::metadata(source)?.len();
+        let target_len = volume.capacity_bytes.unwrap_or(source_len);
+        if target_len > source_len {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&temporary_path)?
+                .set_len(target_len)
+                .with_context(|| {
+                    format!(
+                        "grow provisioned backing file for volume {} to {} bytes",
+                        volume.volume_id, target_len
+                    )
+                })?;
+        }
         let copied = std::fs::metadata(&temporary_path)?;
-        if !copied.is_file() || copied.len() != source_len {
+        if !copied.is_file() || copied.len() != target_len {
             return Err(anyhow!(
                 "provisioned backing file size mismatch for volume {}: expected {}, got {}",
                 volume.volume_id,
-                source_len,
+                target_len,
                 copied.len()
             ));
         }
@@ -1106,6 +1169,7 @@ mod tests {
             rublk: PathBuf::from("/usr/local/bin/rublk"),
             backing_file: PathBuf::from("/var/lib/iaas/volumes/root.raw"),
             source_template: None,
+            capacity_bytes: None,
             logical_block_size: None,
             buffered_io: false,
             state: DesiredVolumeState::Present,
@@ -1353,6 +1417,7 @@ mod tests {
             rublk,
             backing_file: backing.clone(),
             source_template: Some(source.clone()),
+            capacity_bytes: Some(1024),
             logical_block_size: Some(512),
             buffered_io: false,
             state: DesiredVolumeState::Present,
@@ -1360,7 +1425,9 @@ mod tests {
         };
 
         provision_backing(&volume).unwrap();
-        assert_eq!(std::fs::read(&backing).unwrap(), b"immutable template data");
+        let contents = std::fs::read(&backing).unwrap();
+        assert_eq!(contents.len(), 1024);
+        assert_eq!(&contents[..23], b"immutable template data");
         let ownership = ownership_path(&volume).unwrap();
         let metadata: OwnershipMetadata =
             serde_json::from_slice(&std::fs::read(&ownership).unwrap()).unwrap();
