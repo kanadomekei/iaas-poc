@@ -8,7 +8,9 @@ iaas-poc/
 ├── flake.nix              # nix devShell (clang/bpftool/libbpf/rust/iproute2)
 ├── bpf/vmswitch.bpf.c     # データプレーン (eBPF, C)
 ├── bpf/vmlinux.h          # bpftool btf dump から生成
-├── src/main.rs            # VM/eBPF観測・reconcileと全体の調停
+├── src/main.rs            # 副作用を持たない薄いbinary entrypoint
+├── src/lib.rs             # VM/eBPF観測・reconcileのlibrary crate
+├── src/app.rs             # CLI commandから制御プレーン処理への配線
 ├── src/cli.rs             # CLI定義とパーステスト
 ├── src/command.rs         # 外部command・systemd共通処理
 ├── src/model.rs           # desired/observed/reconcileのデータ型
