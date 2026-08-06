@@ -22,7 +22,7 @@ UMask=0077
 # observeには他プロセスの/procとホストのnetwork namespaceが必要なため、
 # ProtectProc/PrivateNetworkは有効にしない。
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON CAP_SYS_ADMIN
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -30,11 +30,17 @@ ProtectKernelTunables=yes
 ReadWritePaths=/sys/fs/bpf
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
 RestrictSUIDSGID=yes
+RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictRealtime=yes
 SystemCallArchitectures=native
+TasksMax=512
+LimitNOFILE=65536
+OOMPolicy=stop
 
 [Install]
 WantedBy=multi-user.target

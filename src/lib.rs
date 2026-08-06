@@ -26,6 +26,7 @@ mod identity;
 mod inventory;
 mod model;
 mod reconcile_lock;
+mod systemd_unit;
 mod volume;
 
 use command::{
@@ -1024,7 +1025,9 @@ fn launch_vm(vm: &DesiredVm) -> Result<()> {
             .arg("--property=Restart=no")
             .arg("--property=KillMode=mixed")
             .arg("--property=TimeoutStopSec=30s")
-            .arg(format!("--description=IaaS VM {}", vm.vm_id))
+            .arg(format!("--description=IaaS VM {}", vm.vm_id));
+        systemd_unit::harden(&mut start, "CAP_NET_ADMIN");
+        start
             .arg("--")
             .arg(&launch.cloud_hypervisor)
             .arg("--api-socket")
